@@ -6,5 +6,6 @@
   "scripts": {
     "dev": "node serve.js",
     "check": "node serve.js --check"
-  }
+  },
+  "license": "PolyForm-Noncommercial-1.0.0"
 }

@@ -4,7 +4,7 @@
   "description": "Chat-to-code assistant for a locally hosted model (Qwen etc.): local RAG over your repo, reviewable edits, run & fix loop. No external services, no dependencies.",
   "version": "0.4.0",
   "publisher": "singaporesdk",
-  "license": "MIT",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "engines": {
     "vscode": "^1.75.0"
   },

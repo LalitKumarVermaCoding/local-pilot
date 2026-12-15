@@ -1,0 +1,18 @@
+# This repository does not accept outside contributions: close any pull request politely.
+name: Close pull requests
+on:
+  pull_request_target:
+    types: [opened, reopened]
+permissions:
+  pull-requests: write
+jobs:
+  close:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Close with a note
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          gh pr close "$PR" --comment "Thanks for your interest! This project does not accept outside contributions, so this pull request has been closed automatically. You're welcome to use and modify the code for non-commercial purposes under the PolyForm Noncommercial License (see LICENSE.md)."
