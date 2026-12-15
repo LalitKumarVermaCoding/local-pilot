@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src {{csp}}; script-src 'nonce-{{nonce}}';">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="{{css}}">
+</head>
+<body>
+  <div id="toolbar">
+    <button id="btnRun" title="Build & run the app (Run command)">▶ Run</button>
+    <button id="btnStop" title="Stop the app" disabled>■</button>
+    <button id="btnFix" title="Send the last run errors to the model" disabled>Fix error</button>
+    <span class="spacer"></span>
+    <button id="btnUndo" class="icon" title="Revert the last applied change" disabled>↶</button>
+    <button id="btnNew" class="icon" title="New chat (forget follow-up history)">＋</button>
+    <button id="btnMore" class="icon" title="More">⋯</button>
+    <div id="menu" hidden>
+      <button data-cmd="ping">Test model connection</button>
+      <button data-cmd="reindex">Rebuild code index</button>
+      <button data-cmd="setRun">Set run command…</button>
+      <button data-cmd="gitLog">Show git safety-net steps</button>
+      <button data-cmd="showRunLog">Show full run log</button>
+      <button data-cmd="settings">Settings</button>
+    </div>
+  </div>
+  <div id="tabs">
+    <button id="tabChat" class="tab on">Chat</button>
+    <button id="tabHistory" class="tab">History <span id="histCount" class="badge" hidden></span></button>
+    <span class="spacer"></span>
+    <span id="gitTag" class="muted"></span>
+  </div>
+  <div id="statusline"></div>
+
+  <div id="queuebar" hidden>
+    <span id="queueText"></span>
+    <span class="spacer"></span>
+    <button id="btnPause" class="link">Pause</button>
+    <button id="btnClear" class="link">Clear queue</button>
+  </div>
+
+  <div id="messages">
+    <div class="empty" id="empty">
+      <p><b>Ask for a change in plain words.</b></p>
+      <p>“Make the login button blue”<br>“Hide the orders banner when the list is empty”<br>“Use the primary colour from @theme.js in the header”</p>
+      <p class="muted">Pick a screen below, or keep the file open. Send more while the model works: requests queue up and wait for your review.</p>
+    </div>
+  </div>
+
+  <div id="history" hidden>
+    <input id="histFilter" type="search" placeholder="Filter history…">
+    <div id="histList"></div>
+  </div>
+
+  <div id="runlog" hidden>
+    <div id="runhead"><span id="runstate"></span><button id="btnRunToggle" class="link">hide</button></div>
+    <pre id="runtext"></pre>
+  </div>
+
+  <div id="composer">
+    <div id="ctxrow">
+      <button id="screenChip" class="chip" title="Pick the screen you are working on">📱 Screen: any ▾</button>
+      <button id="screenClear" class="chip x" title="Clear screen" hidden>✕</button>
+      <label class="chk"><input type="checkbox" id="useEditor" checked> open file</label>
+      <label class="chk" title="Each line becomes its own queued task"><input type="checkbox" id="batch"> one task per line</label>
+    </div>
+    <div id="screenPanel" hidden>
+      <input id="screenFilter" type="search" placeholder="Search screens… (LoginScreen, /settings, Fragment)">
+      <div id="screenList"></div>
+    </div>
+    <textarea id="input" rows="3" placeholder="Describe the change…  (Enter to send, Shift+Enter for a new line)"></textarea>
+    <div id="actions">
+      <span id="timer" class="muted"></span>
+      <button id="btnCancel" hidden title="Stop the request that is running now">Cancel current</button>
+      <button id="btnSend" class="primary">Send</button>
+    </div>
+  </div>
+  <script nonce="{{nonce}}" src="{{js}}"></script>
+</body>
+</html>

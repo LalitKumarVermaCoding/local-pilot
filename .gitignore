@@ -1,0 +1,6 @@
+.localpilot/
+node_modules/
+.DS_Store
+demo-recorder/work/
+demo-recorder/frames/
+demo-recorder/*.jpg

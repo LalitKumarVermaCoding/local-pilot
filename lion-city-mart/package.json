@@ -1,0 +1,10 @@
+{
+  "name": "lion-city-mart",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Small React sample site for testing LocalPilot. Runs with no npm install (React + Babel vendored).",
+  "scripts": {
+    "dev": "node serve.js",
+    "check": "node serve.js --check"
+  }
+}

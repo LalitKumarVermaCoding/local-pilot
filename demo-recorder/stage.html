@@ -1,0 +1,81 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+*{box-sizing:border-box} body{margin:0;width:1920px;height:1080px;overflow:hidden;background:#181818;font-family:Inter,sans-serif;color:#ccc;position:relative}
+#title{height:36px;background:#1f1f1f;border-bottom:1px solid #2b2b2b;display:flex;align-items:center;justify-content:center;font-size:13px;color:#999;position:relative}
+#title .dots{position:absolute;left:14px;display:flex;gap:8px}#title .dots i{width:12px;height:12px;border-radius:50%;display:block}
+#main{display:flex;height:1020px}
+#act{width:48px;background:#181818;border-right:1px solid #2b2b2b;display:flex;flex-direction:column;align-items:center;padding-top:10px;gap:22px;font-size:20px;color:#858585}
+#act .on{color:#fff;border-left:2px solid #0078d4;width:100%;text-align:center}
+#side{width:470px;border-right:1px solid #2b2b2b;display:flex;flex-direction:column}
+.phead{height:34px;font-size:11px;letter-spacing:.08em;color:#bbb;display:flex;align-items:center;padding:0 14px;font-weight:600}
+#panel{flex:1;border:0;width:470px}
+#editor{width:700px;border-right:1px solid #2b2b2b;display:flex;flex-direction:column;background:#1f1f1f}
+#tabs{height:34px;background:#181818;display:flex;align-items:stretch}
+#tab{background:#1f1f1f;border-top:1px solid #0078d4;padding:0 16px;display:flex;align-items:center;font-size:13px;color:#fff;gap:8px}
+#crumbs{height:24px;font-size:12px;color:#999;padding:3px 16px}
+#code{flex:1;overflow:hidden;font:13.5px/21px "DejaVu Sans Mono",monospace;padding:4px 0;position:relative}
+.ln{display:flex;white-space:pre}.ln .n{width:52px;text-align:right;padding-right:16px;color:#6e7681;flex:none}.ln.hl{background:rgba(255,215,0,.08);box-shadow:inset 2px 0 #e2c08d}
+.ln.add{background:rgba(46,160,67,.18)}.ln.del{background:rgba(248,81,73,.18)}.ln.hunk{color:#6e7681}
+.k{color:#569cd6}.s{color:#ce9178}.c{color:#6a9955}.t{color:#4ec9b0}.f{color:#dcdcaa}.p{color:#9cdcfe}
+#app{flex:1;display:flex;flex-direction:column;background:#2b2b2b}
+#urlbar{height:44px;display:flex;align-items:center;gap:10px;padding:0 12px;background:#202124}
+#url{flex:1;background:#303134;border-radius:16px;height:30px;display:flex;align-items:center;padding:0 14px;font-size:13.5px;color:#e8eaed}
+#appframe{flex:1;border:0;background:#fff;width:100%}
+#status{height:24px;background:#0078d4;color:#fff;font-size:12px;display:flex;align-items:center;gap:18px;padding:0 12px}
+#cap{position:absolute;left:50%;bottom:56px;transform:translateX(-50%);max-width:1500px;background:rgba(12,12,12,.92);color:#fff;font:600 30px/1.3 Inter,sans-serif;padding:16px 30px;border-radius:14px;box-shadow:0 10px 40px rgba(0,0,0,.5);text-align:center;transition:opacity .35s;border:1px solid #333}
+#cap small{display:block;font-weight:400;font-size:20px;color:#bbb;margin-top:4px}
+#cap.off{opacity:0}
+#step{position:absolute;right:24px;top:52px;background:#0078d4;color:#fff;font:700 16px Inter;padding:6px 14px;border-radius:20px;box-shadow:0 4px 16px rgba(0,0,0,.4)}
+#step:empty{display:none}
+#cursor{position:absolute;left:900px;top:500px;width:26px;height:26px;pointer-events:none;transition:left .55s cubic-bezier(.3,.7,.3,1),top .55s cubic-bezier(.3,.7,.3,1);z-index:9}
+#cursor svg{filter:drop-shadow(0 2px 3px rgba(0,0,0,.6))}
+#ring{position:absolute;width:40px;height:40px;border-radius:50%;border:3px solid #4daafc;left:-20px;top:-20px;opacity:0;transform:scale(.4)}
+#ring.go{animation:ring .45s ease-out}
+@keyframes ring{0%{opacity:1;transform:scale(.4)}100%{opacity:0;transform:scale(1.4)}}
+#toast{position:absolute;right:24px;bottom:40px;background:#252526;border:1px solid #3c3c3c;color:#ddd;font-size:14px;padding:12px 16px;border-radius:6px;box-shadow:0 6px 20px rgba(0,0,0,.5);max-width:420px;transition:opacity .3s;opacity:0}
+#toast.on{opacity:1}
+#card{position:absolute;inset:0;background:radial-gradient(circle at 30% 20%,#123a6b,#0b0f19 70%);display:flex;flex-direction:column;align-items:center;justify-content:center;color:#fff;text-align:center;transition:opacity .5s;z-index:20}
+#card.off{opacity:0;pointer-events:none}
+#card h1{font:800 84px Inter;margin:0;letter-spacing:-1.5px}
+#card h2{font:500 34px Inter;color:#9ccaff;margin:18px 0 0}
+#card ul{list-style:none;padding:0;margin:34px 0 0;font:500 30px/1.7 Inter;color:#dde}
+#card .foot{position:absolute;bottom:40px;font:400 20px Inter;color:#8899aa}
+</style></head><body>
+<div id="title"><div class="dots"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i></div>lion-city-mart — VS Code</div>
+<div id="main">
+  <div id="act"><div>📄</div><div>🔍</div><div>⎇</div><div class="on">🤖</div></div>
+  <div id="side"><div class="phead">LOCALPILOT: CHAT</div><iframe id="panel" src="/panel"></iframe></div>
+  <div id="editor"><div id="tabs"><div id="tab"><span id="tabname">App.jsx</span></div></div><div id="crumbs"></div><div id="code"></div></div>
+  <div id="app"><div id="urlbar"><span style="color:#9aa0a6">← → ⟳</span><div id="url">127.0.0.1:5173</div></div><iframe id="appframe" src="about:blank"></iframe></div>
+</div>
+<div id="status"><span>⎇ main</span><span id="stext">🤖 LocalPilot</span><span style="flex:1"></span><span>qwen2.5-coder-14b · local</span></div>
+<div id="cap" class="off"></div><div id="step"></div><div id="toast"></div>
+<div id="cursor"><div id="ring"></div><svg width="26" height="26" viewBox="0 0 24 24"><path d="M4 2l15 10-7 1.5L9 21z" fill="#fff" stroke="#000" stroke-width="1.3"/></svg></div>
+<div id="card" class="off"></div>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;');
+function hl(line){let h=esc(line);
+ h=h.replace(/(\/\/.*$)/,'<span class=c>$1</span>');
+ h=h.replace(/('[^']*'|"[^"]*"|`[^`]*`)/g,'<span class=s>$1</span>');
+ h=h.replace(/\b(import|from|export|default|function|const|let|return|if|else|true|false|null|new)\b/g,'<span class=k>$1</span>');
+ h=h.replace(/(&lt;\/?)([A-Z]\w*)/g,'$1<span class=t>$2</span>');
+ return h;}
+function showCode(file,text,line){ $('tabname').textContent=file.split('/').pop(); $('crumbs').textContent=file.split('/').join(' › ');
+ const L=text.split('\n'); const start=Math.max(0,Math.min(line-12,L.length-44)); let html='';
+ for(let i=start;i<Math.min(L.length,start+46);i++) html+=`<div class="ln${i+1===line?' hl':''}"><span class=n>${i+1}</span><span>${hl(L[i])}</span></div>`;
+ $('code').innerHTML=html;}
+function showDiff(title,diff){ $('tabname').textContent=title; const L=diff.split('\n').slice(2); $('crumbs').textContent='Side-by-side diff (shown unified here)';
+ let html='',a=0,b=0;for(const l of L){ if(l.startsWith('@@')){const m=/-(\d+)\S* \+(\d+)/.exec(l);a=+m[1];b=+m[2];html+=`<div class="ln hunk"><span class=n></span><span>${esc(l)}</span></div>`;continue;}
+ const cls=l[0]==='+'?'add':l[0]==='-'?'del':''; const n=l[0]==='-'?a++:(l[0]==='+'?b++:(a++,b++));
+ html+=`<div class="ln ${cls}"><span class=n>${l[0]==='+'?'+':l[0]==='-'?'−':''}</span><span>${hl(l.slice(1))}</span></div>`;}
+ $('code').innerHTML=html;}
+new EventSource('/stage-events').onmessage=e=>{const m=JSON.parse(e.data);
+ if(m.type==='editor')showCode(m.file,m.text,m.line); if(m.type==='diff')showDiff(m.title,m.diff);
+ if(m.type==='toast'){$('toast').textContent='ℹ '+m.text;$('toast').classList.add('on');setTimeout(()=>$('toast').classList.remove('on'),4500);}};
+window.caption=(t,s)=>{const c=$('cap'); if(!t){c.classList.add('off');return;} c.innerHTML=t+(s?'<small>'+s+'</small>':''); c.classList.remove('off');};
+window.step=t=>{$('step').textContent=t||''};
+window.cursor=(x,y)=>{$('cursor').style.left=x+'px';$('cursor').style.top=y+'px'};
+window.click=()=>{const r=$('ring');r.classList.remove('go');void r.offsetWidth;r.classList.add('go')};
+window.card=(html)=>{const c=$('card'); if(!html){c.classList.add('off');return;} c.innerHTML=html; c.classList.remove('off');};
+window.app=(u)=>{$('appframe').src=u;$('url').textContent=u.replace('http://','')};
+</script></body></html>

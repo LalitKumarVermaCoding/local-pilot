@@ -1,0 +1,225 @@
+{
+  "name": "localpilot",
+  "displayName": "LocalPilot",
+  "description": "Chat-to-code assistant for a locally hosted model (Qwen etc.): local RAG over your repo, reviewable edits, run & fix loop. No external services, no dependencies.",
+  "version": "0.2.0",
+  "publisher": "singaporesdk",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Machine Learning",
+    "Other"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "localpilot",
+          "title": "LocalPilot",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "localpilot": [
+        {
+          "type": "webview",
+          "id": "localpilot.chat",
+          "name": "Chat"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "localpilot.focus",
+        "title": "LocalPilot: Open Chat"
+      },
+      {
+        "command": "localpilot.askSelection",
+        "title": "LocalPilot: Ask About Selection"
+      },
+      {
+        "command": "localpilot.reindex",
+        "title": "LocalPilot: Rebuild Code Index"
+      },
+      {
+        "command": "localpilot.run",
+        "title": "LocalPilot: Run / Restart App"
+      },
+      {
+        "command": "localpilot.stop",
+        "title": "LocalPilot: Stop App"
+      },
+      {
+        "command": "localpilot.fix",
+        "title": "LocalPilot: Fix Last Run Error"
+      },
+      {
+        "command": "localpilot.setRunCommand",
+        "title": "LocalPilot: Set Run Command"
+      },
+      {
+        "command": "localpilot.testConnection",
+        "title": "LocalPilot: Test Model Connection"
+      },
+      {
+        "command": "localpilot.pickScreen",
+        "title": "LocalPilot: Pick Screen"
+      },
+      {
+        "command": "localpilot.showSteps",
+        "title": "LocalPilot: Show Git Safety-Net Steps"
+      },
+      {
+        "command": "localpilot.undoLast",
+        "title": "LocalPilot: Revert Last Applied Change"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "localpilot.focus",
+        "key": "ctrl+alt+l",
+        "mac": "ctrl+cmd+l"
+      },
+      {
+        "command": "localpilot.askSelection",
+        "key": "ctrl+alt+k",
+        "mac": "ctrl+cmd+k",
+        "when": "editorHasSelection"
+      },
+      {
+        "command": "localpilot.pickScreen",
+        "key": "ctrl+alt+p",
+        "mac": "ctrl+cmd+p"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "localpilot.askSelection",
+          "when": "editorHasSelection",
+          "group": "navigation@99"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "LocalPilot",
+      "properties": {
+        "localPilot.baseUrl": {
+          "type": "string",
+          "default": "http://localhost:8000/v1",
+          "markdownDescription": "Base URL of your local model server. OpenAI-compatible servers usually end in `/v1` (vLLM, LM Studio, llama.cpp, internal gateways). For Ollama use `http://localhost:11434`."
+        },
+        "localPilot.model": {
+          "type": "string",
+          "default": "qwen2.5-coder",
+          "description": "Model name exactly as the server lists it (use 'Test Model Connection' to see the list)."
+        },
+        "localPilot.apiKey": {
+          "type": "string",
+          "default": "",
+          "description": "Bearer token, if your internal endpoint needs one."
+        },
+        "localPilot.apiStyle": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "openai",
+            "ollama"
+          ],
+          "default": "auto",
+          "description": "API flavour. Auto picks Ollama for :11434 URLs, otherwise OpenAI-compatible."
+        },
+        "localPilot.headers": {
+          "type": "object",
+          "default": {},
+          "description": "Extra HTTP headers for the model server (e.g. a team or gateway header)."
+        },
+        "localPilot.extraBody": {
+          "type": "object",
+          "default": {},
+          "markdownDescription": "Extra JSON merged into each chat request, e.g. `{\"chat_template_kwargs\": {\"enable_thinking\": false}}` for Qwen3 on vLLM."
+        },
+        "localPilot.allowSelfSigned": {
+          "type": "boolean",
+          "default": false,
+          "description": "Accept self-signed / corporate-CA HTTPS certificates for the model server."
+        },
+        "localPilot.temperature": {
+          "type": "number",
+          "default": 0.1
+        },
+        "localPilot.maxTokens": {
+          "type": "number",
+          "default": 2048,
+          "description": "Max tokens the model may write per answer. Lower = faster on a slow server."
+        },
+        "localPilot.contextTokens": {
+          "type": "number",
+          "default": 6000,
+          "description": "How much code (approx. tokens) to send per request. Lower = faster; raise if the model often answers NEED:."
+        },
+        "localPilot.contextWindow": {
+          "type": "number",
+          "default": 0,
+          "description": "Ollama only: num_ctx to request (0 = server default)."
+        },
+        "localPilot.timeoutSec": {
+          "type": "number",
+          "default": 900,
+          "description": "Give up on a model request after this many seconds."
+        },
+        "localPilot.noThink": {
+          "type": "boolean",
+          "default": true,
+          "description": "Append /no_think to prompts so Qwen3 skips long reasoning (ignored by other models)."
+        },
+        "localPilot.embeddingModel": {
+          "type": "string",
+          "default": "",
+          "description": "Optional embedding model on the same server for semantic search. Leave empty to use fast keyword search only (recommended for slow servers)."
+        },
+        "localPilot.embeddingBaseUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Optional separate base URL for embeddings (OpenAI-compatible)."
+        },
+        "localPilot.exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Extra glob patterns to keep out of the index, e.g. \"**/legacy/**\"."
+        },
+        "localPilot.runCommand": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Command that builds and runs your app, e.g. `npm run dev`, `./gradlew installDebug && adb shell am start -n com.app/.MainActivity`, or an `xcodebuild \u2026 && xcrun simctl launch \u2026` line."
+        },
+        "localPilot.runCwd": {
+          "type": "string",
+          "default": "",
+          "description": "Folder to run the command in, relative to the workspace (default: workspace root)."
+        },
+        "localPilot.autoApply": {
+          "type": "boolean",
+          "default": false,
+          "description": "Apply proposed edits without waiting for Accept (you can still Undo)."
+        },
+        "localPilot.runAfterApply": {
+          "type": "boolean",
+          "default": false,
+          "description": "Restart the run command automatically after edits are applied."
+        }
+      }
+    }
+  }
+}

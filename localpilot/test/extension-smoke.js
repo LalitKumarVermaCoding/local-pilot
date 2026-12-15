@@ -1,0 +1,258 @@
+'use strict';
+// Loads extension.js against a small fake `vscode` API and drives the chat panel like a user:
+// ask -> stream -> diff -> Apply & Run -> run output -> Fix error -> Undo.
+const Module = require('module');
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { createMock } = require('./mock-llm');
+
+const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'lpx-'));
+fs.cpSync(path.join(__dirname, 'sample'), repo, { recursive: true });
+{ const g = (...a) => require('child_process').execFileSync('git', a, { cwd: repo }); g('init', '-q', '-b', 'main'); g('add', '.'); g('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init'); }
+
+const settings = { contextTokens: 3000, noThink: true, exclude: [], autoApply: false, runAfterApply: false, temperature: 0.1, maxTokens: 512, timeoutSec: 30, headers: {}, extraBody: {}, apiStyle: 'auto', embeddingModel: '', runCwd: '' };
+const posted = [];
+let msgHandler = null;
+const commands = {};
+const docs = [];
+
+class EventEmitter { constructor() { this.l = []; this.event = (f) => { this.l.push(f); return { dispose() {} }; }; } fire(x) { this.l.forEach((f) => f(x)); } }
+class Position { constructor(line, character) { this.line = line; this.character = character; } }
+class Range { constructor(a, b) { this.start = a; this.end = b; } }
+class Selection extends Range { constructor(a, b) { super(a, b); this.isEmpty = a.line === b.line && a.character === b.character; } }
+const Uri = {
+  file: (p) => ({ scheme: 'file', fsPath: p, path: p, toString: () => 'file://' + p }),
+  parse: (s) => { const [scheme, rest] = s.split(/:(.*)/); return { scheme, path: rest, fsPath: rest, toString: () => s }; },
+  joinPath: (u, ...p) => Uri.file(path.join(u.fsPath, ...p)),
+};
+function makeDoc(p) {
+  let text = fs.readFileSync(p, 'utf8');
+  const d = {
+    uri: Uri.file(p), isClosed: false,
+    getText: () => text,
+    get lineCount() { return text.split('\n').length; },
+    positionAt: (off) => { const pre = text.slice(0, off).split('\n'); return new Position(pre.length - 1, pre[pre.length - 1].length); },
+    offsetAt: (pos) => { const ls = text.split('\n'); let o = 0; for (let i = 0; i < pos.line; i++) o += ls[i].length + 1; return o + pos.character; },
+    _set: (t) => { text = t; },
+    save: async () => { fs.writeFileSync(p, text); return true; },
+  };
+  docs.push(d);
+  return d;
+}
+class WorkspaceEdit {
+  constructor() { this.ops = []; }
+  replace(uri, range, text) { this.ops.push({ k: 'replace', uri, range, text }); }
+  insert(uri, pos, text) { this.ops.push({ k: 'insert', uri, pos, text }); }
+  createFile(uri) { this.ops.push({ k: 'create', uri }); }
+  deleteFile(uri) { this.ops.push({ k: 'delete', uri }); }
+}
+const vscode = {
+  EventEmitter, Position, Range, Selection, Uri, WorkspaceEdit,
+  StatusBarAlignment: { Left: 1 }, ConfigurationTarget: { Global: 1, Workspace: 2 }, TextEditorRevealType: { InCenter: 2 },
+  workspace: {
+    workspaceFolders: [{ uri: Uri.file(repo) }],
+    getConfiguration: () => ({ get: (k) => settings[k], update: async (k, v) => { settings[k] = v; } }),
+    saveAll: async () => true,
+    get textDocuments() { return docs; },
+    openTextDocument: async (p) => docs.find((d) => d.uri.fsPath === (p.fsPath || p)) || makeDoc(p.fsPath || p),
+    applyEdit: async (e) => {
+      for (const op of e.ops) {
+        const p = op.uri.fsPath;
+        if (op.k === 'create') { fs.mkdirSync(path.dirname(p), { recursive: true }); if (!fs.existsSync(p)) fs.writeFileSync(p, ''); continue; }
+        if (op.k === 'delete') { fs.rmSync(p, { force: true }); continue; }
+        const d = await vscode.workspace.openTextDocument(p);
+        const t = d.getText();
+        if (op.k === 'replace') d._set(t.slice(0, d.offsetAt(op.range.start)) + op.text + t.slice(d.offsetAt(op.range.end)));
+        else d._set(t.slice(0, d.offsetAt(op.pos)) + op.text + t.slice(d.offsetAt(op.pos)));
+      }
+      return true;
+    },
+    createFileSystemWatcher: () => ({ onDidChange() {}, onDidCreate() {}, onDidDelete() {}, dispose() {} }),
+    registerTextDocumentContentProvider: (s, p) => { vscode._provider = p; return { dispose() {} }; },
+    onDidChangeConfiguration: () => ({ dispose() {} }),
+  },
+  window: {
+    activeTextEditor: null,
+    createOutputChannel: () => ({ appendLine() {}, append() {}, clear() {}, show() {}, dispose() {} }),
+    createStatusBarItem: () => ({ show() {}, dispose() {} }),
+    registerWebviewViewProvider: (id, p) => { vscode._chat = p; return { dispose() {} }; },
+    showErrorMessage: (m) => { console.log('    [error toast] ' + m); },
+    showWarningMessage: async (m) => { console.log('    [warn toast] ' + m); return undefined; },
+    showInformationMessage: async () => undefined,
+    showTextDocument: async (d) => ({ document: d, revealRange() {}, selection: null }),
+    showQuickPick: async (items) => items[0],
+    showInputBox: async (o) => o.value,
+  },
+  commands: {
+    registerCommand: (id, f) => { commands[id] = f; return { dispose() {} }; },
+    executeCommand: async (id, ...a) => { if (commands[id]) return commands[id](...a); vscode._executed = [id, ...a]; },
+  },
+};
+const origResolve = Module._resolveFilename;
+Module._resolveFilename = function (req, ...rest) { return req === 'vscode' ? 'vscode' : origResolve.call(this, req, ...rest); };
+require.cache.vscode = { id: 'vscode', filename: 'vscode', loaded: true, exports: vscode };
+
+const waitFor = async (pred, ms = 8000) => { const t = Date.now(); while (Date.now() - t < ms) { const r = posted.find(pred); if (r) return r; await new Promise((x) => setTimeout(x, 20)); } throw new Error('timeout waiting for message'); };
+
+(async () => {
+  const mock = await createMock();
+  settings.baseUrl = `http://127.0.0.1:${mock.port}/v1`;
+  settings.model = 'qwen2.5-coder-7b';
+  const ext = require('../extension');
+  const ctx = { subscriptions: [], extensionUri: Uri.file(path.join(__dirname, '..')), extensionPath: path.join(__dirname, '..') };
+  ext.activate(ctx);
+  const view = {
+    webview: { options: {}, cspSource: 'vscode-resource:', html: '', asWebviewUri: (u) => u, postMessage: (m) => { posted.push(m); return true; }, onDidReceiveMessage: (h) => { msgHandler = h; } },
+    onDidDispose() {},
+  };
+  vscode._chat.resolveWebviewView(view);
+  assert.ok(view.webview.html.includes('nonce-') && !view.webview.html.includes('{{'), 'html template filled');
+  await waitFor((m) => m.type === 'state' && m.files >= 8);
+  console.log('  ✔ activates, renders panel, indexes workspace');
+
+  // user has LoginScreen.kt open
+  const kt = path.join(repo, 'android/app/src/main/java/com/demo/ui/LoginScreen.kt');
+  const d = await vscode.workspace.openTextDocument(kt);
+  vscode.window.activeTextEditor = { document: d, selection: new Selection(new Position(0, 0), new Position(0, 0)) };
+
+  mock.state.queue.push('Making the login button blue.\n\nandroid/app/src/main/java/com/demo/ui/LoginScreen.kt\n<<<<<<< SEARCH\n            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF333333))\n=======\n            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E66F5))\n>>>>>>> REPLACE');
+  await msgHandler({ type: 'ask', text: 'make the login button blue' });
+  const q1 = await waitFor((m) => m.type === 'turnQueued');
+  assert.strictEqual(q1.activeFile, 'android/app/src/main/java/com/demo/ui/LoginScreen.kt');
+  await waitFor((m) => m.type === 'turnRunning' && m.id === q1.id);
+  const ctxMsg = await waitFor((m) => m.type === 'context');
+  assert.strictEqual(ctxMsg.reasons[0].file, 'android/app/src/main/java/com/demo/ui/LoginScreen.kt');
+  const done = await waitFor((m) => m.type === 'turnDone');
+  assert.strictEqual(done.files.length, 1);
+  console.log('  ✔ ask → queued → running → proposal (+' + done.files[0].add + ' −' + done.files[0].del + ')');
+
+  await msgHandler({ type: 'diff', id: done.id, file: done.files[0].rel });
+  assert.strictEqual(vscode._executed[0], 'vscode.diff');
+  assert.ok(vscode._provider.provideTextDocumentContent(vscode._executed[2]).includes('0xFF1E66F5'));
+  console.log('  ✔ diff view shows proposed content');
+
+  settings.runCommand = 'echo "BUILD OK"; echo "LoginScreen.kt:21: error: Unresolved reference: foo" >&2; exit 1';
+  await msgHandler({ type: 'apply', id: done.id, run: true });
+  assert.ok(fs.readFileSync(kt, 'utf8').includes('Color(0xFF1E66F5)'), 'file changed on disk');
+  const applied = await waitFor((m) => m.type === 'applied');
+  assert.ok(applied.commit && applied.branch === 'localpilot/main', JSON.stringify(applied));
+  const g = (...a) => require('child_process').execFileSync('git', a, { cwd: repo, encoding: 'utf8' });
+  assert.ok(g('log', '-1', '--format=%s', 'localpilot/main').includes('LocalPilot: make the login button blue'));
+  assert.strictEqual(g('rev-parse', '--abbrev-ref', 'HEAD').trim(), 'main');
+  const exit = await waitFor((m) => m.type === 'runExit');
+  assert.strictEqual(exit.code, 1); assert.ok(exit.hasErrors);
+  console.log('  ✔ Apply & Run: file written, git step ' + applied.commit + ' on localpilot/main (main untouched), app ran');
+
+  // ---- task queue: 3 changes in one go (one per line), they run one by one
+  posted.length = 0;
+  mock.state.queue.length = 0;
+  mock.state.queue.push(
+    'web/src/theme.js\n<<<<<<< SEARCH\n  primary: \'#6200ee\',\n=======\n  primary: \'#0057ff\',\n>>>>>>> REPLACE',
+    'web/src/theme.js\n<<<<<<< SEARCH\n  text: \'#111111\',\n=======\n  text: \'#222222\',\n>>>>>>> REPLACE',
+    'ios/Demo/ProfileView.swift\n<<<<<<< SEARCH\n        Text(name).font(.title)\n=======\n        Text(name).font(.title).bold()\n>>>>>>> REPLACE');
+  await msgHandler({ type: 'ask', batch: true, text: '1. primary colour blue\n2. darker body text\n- bold profile name', useEditor: false });
+  const queued = posted.filter((m) => m.type === 'turnQueued');
+  assert.strictEqual(queued.length, 3);
+  assert.deepStrictEqual(queued.map((q) => q.query), ['primary colour blue', 'darker body text', 'bold profile name']);
+  const doneAll = [];
+  for (const q of queued) doneAll.push(await waitFor((m) => m.type === 'turnDone' && m.id === q.id, 15000));
+  const order = posted.filter((m) => m.type === 'turnRunning' || m.type === 'turnDone').map((m) => m.type[4]);
+  assert.strictEqual(order.join(''), 'RDRDRD', 'one at a time: ' + order.join(''));
+  console.log('  ✔ queue: 3 tasks from one message ran strictly one after another');
+
+  // apply all three (two touch the same file: second is re-applied onto the new text)
+  for (const dn of doneAll) { await msgHandler({ type: 'apply', id: dn.id }); }
+  const theme = fs.readFileSync(path.join(repo, 'web/src/theme.js'), 'utf8');
+  assert.ok(theme.includes('#0057ff') && theme.includes('#222222'), theme);
+  console.log('  ✔ queued proposals on the same file all apply cleanly');
+
+  // ---- history: list, revert an OLD step (primary colour) while later step stays
+  posted.length = 0;
+  await msgHandler({ type: 'getHistory' });
+  const hist = await waitFor((m) => m.type === 'history');
+  assert.ok(hist.items.length >= 4 && hist.items.every((h) => h.status === 'applied'), JSON.stringify(hist.items.map((h) => h.status)));
+  await msgHandler({ type: 'revert', id: doneAll[0].id });
+  const theme2 = fs.readFileSync(path.join(repo, 'web/src/theme.js'), 'utf8');
+  assert.ok(theme2.includes('#6200ee') && theme2.includes('#222222'), theme2);
+  assert.ok(g('log', '-1', '--format=%s', 'localpilot/main').startsWith('LocalPilot: Revert: primary colour blue'));
+  console.log('  ✔ history: reverted step 2 of 4 only; later step kept; revert recorded in git');
+
+  // history diff + re-run
+  await msgHandler({ type: 'diff', id: doneAll[1].id, file: 'web/src/theme.js' });
+  assert.ok(vscode._provider.provideTextDocumentContent(vscode._executed[2]).includes('#222222'));
+  mock.state.queue.push('No change needed.');
+  posted.length = 0;
+  await msgHandler({ type: 'rerun', id: doneAll[2].id });
+  const rq = await waitFor((m) => m.type === 'turnQueued');
+  assert.strictEqual(rq.query, 'bold profile name');
+  await waitFor((m) => m.type === 'turnDone');
+  console.log('  ✔ history: diff of an old step, re-run');
+
+  // ---- remove a queued task + pause
+  posted.length = 0;
+  await msgHandler({ type: 'queuePause' });
+  await msgHandler({ type: 'ask', text: 'task A', useEditor: false });
+  await msgHandler({ type: 'ask', text: 'task B', useEditor: false });
+  const qa = posted.filter((m) => m.type === 'turnQueued');
+  await msgHandler({ type: 'queueRemove', id: qa[0].id });
+  assert.ok(posted.some((m) => m.type === 'turnRemoved' && m.id === qa[0].id));
+  mock.state.queue.push('ok');
+  await msgHandler({ type: 'queuePause' });
+  await waitFor((m) => m.type === 'turnDone' && m.id === qa[1].id);
+  assert.ok(!posted.some((m) => m.type === 'turnRunning' && m.id === qa[0].id));
+  console.log('  ✔ queue: pause, remove a waiting task, resume');
+
+  // ---- screen picker
+  posted.length = 0;
+  await msgHandler({ type: 'getScreens' });
+  const sc = await waitFor((m) => m.type === 'screens');
+  const settingsVc = sc.screens.find((x) => x.name === 'SettingsViewController');
+  assert.ok(settingsVc && sc.screens.some((x) => x.name === 'MainActivity'));
+  mock.state.queue.push('No change.');
+  await msgHandler({ type: 'ask', text: 'make the title bigger', screen: settingsVc, useEditor: true });
+  const sctx = await waitFor((m) => m.type === 'context');
+  assert.strictEqual(sctx.reasons[0].file, 'ios/Demo/SettingsViewController.swift');
+  await waitFor((m) => m.type === 'turnDone');
+  console.log('  ✔ screen picker: ' + sc.screens.length + ' screens; picked screen drives the context');
+
+  // ---- fix error + undo last
+  mock.state.queue.push('Nothing to change.');
+  posted.length = 0;
+  await msgHandler({ type: 'fix' });
+  const fixQ = await waitFor((m) => m.type === 'turnQueued');
+  assert.ok(fixQ.hasError);
+  const fixCtx = await waitFor((m) => m.type === 'context');
+  assert.ok(fixCtx.reasons.some((r) => /error at/.test(r.why)), JSON.stringify(fixCtx.reasons));
+  await waitFor((m) => m.type === 'turnDone');
+  console.log('  ✔ Fix error: run errors + failing file go to the model');
+
+  await msgHandler({ type: 'undo' }); // last applied = ProfileView bold
+  assert.ok(!fs.readFileSync(path.join(repo, 'ios/Demo/ProfileView.swift'), 'utf8').includes('.bold()'));
+  console.log('  ✔ ↶ reverts the last applied change');
+
+  posted.length = 0;
+  settings.baseUrl = 'http://127.0.0.1:1/v1';
+  await msgHandler({ type: 'ask', text: 'anything' });
+  const err = await waitFor((m) => m.type === 'turnError');
+  assert.ok(/Nothing is listening/.test(err.hint), err.hint);
+  console.log('  ✔ friendly error when the model server is down');
+
+  settings.baseUrl = `http://127.0.0.1:${mock.port}/v1`;
+  posted.length = 0;
+  await msgHandler({ type: 'ping' });
+  const info = await waitFor((m) => m.type === 'info');
+  assert.ok(info.text.includes('qwen2.5-coder-7b'));
+  console.log('  ✔ Test connection lists server models');
+
+  // history survives a restart
+  const { History } = require('../core/history');
+  assert.ok(new History(repo).entries.length >= 9);
+  console.log('  ✔ history persisted in .localpilot/');
+
+  await ext.deactivate();
+  await mock.close();
+  console.log('\nextension smoke test passed');
+  process.exit(0);
+})().catch((e) => { console.error('  ✘ ' + (e.stack || e)); process.exit(1); });

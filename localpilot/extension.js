@@ -1,0 +1,606 @@
+'use strict';
+// LocalPilot — VS Code glue: chat panel, task queue, history, git safety net, screen picker,
+// diff review, apply/revert, run & fix loop. All logic lives in ./core (plain Node, no dependencies).
+
+const vscode = require('vscode');
+const fs = require('fs');
+const path = require('path');
+const { CodeIndex } = require('./core/indexer');
+const { LlmClient } = require('./core/llm');
+const { Agent } = require('./core/agent');
+const { computeEdits, parseEdits, unifiedDiff } = require('./core/edits');
+const { Runner } = require('./core/runner');
+const { suggestRunCommands } = require('./core/detect');
+const { globToRegExp, DEFAULT_EXTS } = require('./core/walker');
+const { History } = require('./core/history');
+const { GitSafe } = require('./core/gitsafe');
+const { findScreens } = require('./core/screens');
+
+const SCHEME = 'localpilot-proposed';
+
+let state = null;
+
+function cfg() { return vscode.workspace.getConfiguration('localPilot'); }
+
+function rootFolder() {
+  const f = vscode.workspace.workspaceFolders;
+  return f && f.length ? f[0].uri.fsPath : null;
+}
+
+function makeLlm() {
+  const c = cfg();
+  return new LlmClient({
+    baseUrl: c.get('baseUrl'), model: c.get('model'), apiKey: c.get('apiKey'), apiStyle: c.get('apiStyle'),
+    temperature: c.get('temperature'), maxTokens: c.get('maxTokens'), timeoutSec: c.get('timeoutSec'),
+    headers: c.get('headers'), extraBody: c.get('extraBody'), allowSelfSigned: c.get('allowSelfSigned'),
+    embeddingModel: c.get('embeddingModel'), embeddingBaseUrl: c.get('embeddingBaseUrl') || undefined,
+    contextWindow: c.get('contextWindow') || undefined,
+  });
+}
+
+function makeAgent() {
+  const c = cfg();
+  const prevHistory = state.agent ? state.agent.history : [];
+  state.agent = new Agent({
+    index: state.index, llm: makeLlm(),
+    settings: { budgetTokens: c.get('contextTokens'), noThink: c.get('noThink'), useEmbeddings: !!c.get('embeddingModel'), screens: () => getScreens() },
+  });
+  state.agent.history = prevHistory;
+}
+
+const diffStats = (rel, a, b) => {
+  const d = unifiedDiff(rel, a || '', b || '');
+  const lines = d.split('\n');
+  return {
+    add: lines.filter((l) => l.startsWith('+') && !l.startsWith('+++')).length,
+    del: lines.filter((l) => l.startsWith('-') && !l.startsWith('---')).length,
+    diff: lines.slice(2, 80).join('\n'),
+  };
+};
+
+// ---------------------------------------------------------------- virtual docs (for diffs)
+class ProposedProvider {
+  constructor() { this.map = new Map(); this._em = new vscode.EventEmitter(); this.onDidChange = this._em.event; }
+  set(key, text) { this.map.set(key, text); this._em.fire(vscode.Uri.parse(`${SCHEME}:/${key}`)); }
+  provideTextDocumentContent(uri) { return this.map.get(uri.path.replace(/^\//, '')) || ''; }
+}
+
+// ---------------------------------------------------------------- chat webview
+class ChatView {
+  constructor(ctx) { this.ctx = ctx; this.view = null; this.queue = []; }
+
+  resolveWebviewView(view) {
+    this.view = view;
+    const media = vscode.Uri.joinPath(this.ctx.extensionUri, 'media');
+    view.webview.options = { enableScripts: true, localResourceRoots: [media] };
+    const nonce = String(Math.random()).slice(2) + Date.now();
+    view.webview.html = fs.readFileSync(path.join(this.ctx.extensionPath, 'media', 'chat.html'), 'utf8')
+      .replace(/{{csp}}/g, view.webview.cspSource)
+      .replace(/{{nonce}}/g, nonce)
+      .replace('{{css}}', view.webview.asWebviewUri(vscode.Uri.joinPath(media, 'chat.css')).toString())
+      .replace('{{js}}', view.webview.asWebviewUri(vscode.Uri.joinPath(media, 'chat.js')).toString());
+    view.webview.onDidReceiveMessage((m) => onMessage(m).catch((e) => this.post({ type: 'error', text: e.message })));
+    view.onDidDispose(() => { this.view = null; });
+    for (const m of this.queue.splice(0)) view.webview.postMessage(m);
+    pushStatus();
+  }
+
+  post(msg) { if (this.view) this.view.webview.postMessage(msg); else this.queue.push(msg); }
+}
+
+// ---------------------------------------------------------------- index lifecycle
+function excluded(rel) {
+  return (cfg().get('exclude') || []).map(globToRegExp).some((r) => r.test(rel));
+}
+
+async function buildIndex(force) {
+  if (!state.index) return;
+  state.indexing = true; pushStatus();
+  await new Promise((r) => setTimeout(r, 10));
+  try {
+    if (force) { state.index.files = {}; state.index.chunks = {}; state.index._rebuildStats(); }
+    state.index.opts.walk = { exclude: cfg().get('exclude') || [] };
+    const t = Date.now();
+    const r = state.index.build();
+    state.index.save();
+    state.screens = null;
+    state.log.appendLine(`[index] ${r.files} files, ${r.chunks} chunks, ${r.changed} changed in ${Date.now() - t} ms`);
+  } catch (e) {
+    vscode.window.showErrorMessage('LocalPilot indexing failed: ' + e.message);
+  } finally { state.indexing = false; pushStatus(); }
+  if (cfg().get('embeddingModel')) embedInBackground();
+}
+
+async function embedInBackground() {
+  if (state.embedding) return;
+  state.embedding = { cancelled: false };
+  const llm = makeLlm();
+  try {
+    const n = await state.index.embedMissing((t) => llm.embed(t), {
+      batch: 16, token: state.embedding,
+      onProgress: (a, b) => { state.embedProgress = `${a}/${b}`; pushStatus(); if (a % 160 === 0) state.index.save(); },
+    });
+    if (n) state.index.save();
+  } catch (e) {
+    state.log.appendLine('[embeddings] ' + e.message + ' — falling back to keyword search');
+  } finally { state.embedding = null; state.embedProgress = null; pushStatus(); }
+}
+
+const pendingFiles = new Set();
+let reindexTimer = null;
+function scheduleReindex(uri) {
+  const root = rootFolder();
+  if (!root || !state.index || uri.scheme !== 'file') return;
+  const rel = path.relative(root, uri.fsPath).split(path.sep).join('/');
+  if (rel.startsWith('..') || rel.startsWith('.localpilot') || /(^|\/)(node_modules|\.git|build|Pods|DerivedData|\.gradle)\//.test(rel) || excluded(rel)) return;
+  pendingFiles.add(rel);
+  clearTimeout(reindexTimer);
+  reindexTimer = setTimeout(flushReindex, 800);
+}
+function flushReindex() {
+  const root = rootFolder();
+  for (const f of pendingFiles) {
+    if (!DEFAULT_EXTS.has(path.extname(f).toLowerCase())) continue;
+    if (fs.existsSync(path.join(root, f))) state.index.indexFile(f, fs.statSync(path.join(root, f)));
+    else state.index._removeFile(f);
+  }
+  pendingFiles.clear();
+  state.screens = null;
+  try { state.index.save(); } catch { /* ignore */ }
+  pushStatus();
+  if (cfg().get('embeddingModel')) embedInBackground();
+}
+
+function lastApplied() {
+  return state.history ? [...state.history.entries].reverse().find((e) => e.status === 'applied') : null;
+}
+
+function pushStatus() {
+  if (!state) return;
+  const s = state.index ? state.index.stats() : { files: 0, chunks: 0, embedded: 0 };
+  const c = cfg();
+  state.chat.post({
+    type: 'state',
+    indexing: !!state.indexing, files: s.files, chunks: s.chunks, embedded: s.embedded, embedProgress: state.embedProgress,
+    model: c.get('model'), baseUrl: c.get('baseUrl'), runCommand: c.get('runCommand'),
+    running: state.runner.running, busy: !!state.current, canUndo: !!lastApplied(),
+    queued: state.queue.length, paused: state.paused,
+    git: state.git && state.git.ok ? state.git.shadowName() : null, gitReason: state.git ? state.git.reason : 'no folder',
+  });
+  state.statusItem.text = state.indexing ? '$(sync~spin) LocalPilot'
+    : state.current ? `$(loading~spin) LocalPilot${state.queue.length ? ' +' + state.queue.length : ''}`
+    : `$(hubot) LocalPilot${state.queue.length ? ' · ' + state.queue.length + ' queued' : ''}`;
+  state.statusItem.tooltip = `${s.files} files indexed · model ${c.get('model')}`;
+}
+
+// ---------------------------------------------------------------- task queue
+function editorContext() {
+  const ed = vscode.window.activeTextEditor;
+  const root = rootFolder();
+  if (!ed || !root || ed.document.uri.scheme !== 'file') return {};
+  const rel = path.relative(root, ed.document.uri.fsPath).split(path.sep).join('/');
+  if (rel.startsWith('..')) return {};
+  const sel = ed.selection;
+  return {
+    activeFile: rel,
+    selection: sel && !sel.isEmpty ? { startLine: sel.start.line + 1, endLine: sel.end.line + 1, text: ed.document.getText(sel) } : null,
+  };
+}
+
+let idSeq = 0;
+/** Add a request to the queue. The editor context is captured now, so you can keep working. */
+function enqueue(query, opts = {}) {
+  if (!state.index) { vscode.window.showWarningMessage('Open a folder first.'); return null; }
+  const ec = opts.useEditor === false ? {} : (opts.activeFile ? { activeFile: opts.activeFile } : editorContext());
+  const task = {
+    id: 't' + Date.now().toString(36) + (idSeq++).toString(36),
+    query, ...ec, screen: opts.screen || null, errorText: opts.errorText || null,
+  };
+  state.queue.push(task);
+  state.history.add({ id: task.id, query, activeFile: task.activeFile || null, screen: task.screen, hasError: !!task.errorText, status: 'queued' });
+  state.chat.post({ type: 'turnQueued', id: task.id, query, activeFile: task.activeFile, screen: task.screen, hasError: !!task.errorText, position: state.queue.length + (state.current ? 1 : 0) });
+  pushStatus();
+  setTimeout(processQueue, 0);
+  return task.id;
+}
+
+async function processQueue() {
+  if (state.current || state.paused || !state.queue.length) return;
+  const task = state.queue.shift();
+  state.current = { task, abort: new AbortController() };
+  state.history.update(task.id, { status: 'running', startedAt: Date.now() });
+  state.chat.post({ type: 'turnRunning', id: task.id });
+  state.queue.forEach((t, i) => state.chat.post({ type: 'queuePos', id: t.id, position: i + 2 }));
+  pushStatus();
+  try {
+    await vscode.workspace.saveAll(false);
+    if (pendingFiles.size) { clearTimeout(reindexTimer); flushReindex(); }
+    makeAgent();
+    const res = await state.agent.run(
+      { query: task.query, activeFile: task.activeFile, selection: task.selection, screen: task.screen, errorText: task.errorText },
+      (e) => state.chat.post({ ...e, id: task.id }),
+      state.current.abort.signal,
+    );
+    const changed = res.files.filter((f) => f.proposed !== f.original);
+    state.history.saveSnapshot(task.id, changed.map((f) => ({ rel: f.rel, before: f.isNew ? null : f.original, after: f.proposed })), { answer: res.answer });
+    const files = changed.map((f) => ({ rel: f.rel, isNew: f.isNew, ...diffStats(f.rel, f.original, f.proposed) }));
+    state.history.update(task.id, {
+      status: files.length ? 'ready' : res.failures.length ? 'failed' : 'nochange',
+      prose: res.prose, files: files.map(({ rel, isNew, add, del }) => ({ rel, isNew, add, del })),
+      failures: res.failures.length, ms: res.ms, modelMs: res.modelMs,
+    });
+    state.chat.post({ type: 'turnDone', id: task.id, prose: res.prose, files, failures: res.failures, ms: res.ms, modelMs: res.modelMs });
+    if (files.length && cfg().get('autoApply')) await applyProposal(task.id, cfg().get('runAfterApply'));
+  } catch (e) {
+    const cancelled = /Cancelled|aborted/i.test(e.message);
+    state.history.update(task.id, { status: cancelled ? 'cancelled' : 'failed', error: e.message });
+    state.chat.post({ type: 'turnError', id: task.id, text: cancelled ? 'Cancelled' : e.message, hint: cancelled ? '' : hintFor(e) });
+  } finally {
+    state.current = null;
+    pushStatus();
+    postHistory();
+    if (!state.queue.length && state.queueStartedAt) notifyQueueDone();
+    setTimeout(processQueue, 0);
+  }
+}
+
+function notifyQueueDone() {
+  const ready = state.history.entries.filter((e) => e.status === 'ready' && e.time >= state.queueStartedAt).length;
+  state.queueStartedAt = null;
+  if (ready > 1) vscode.window.showInformationMessage(`LocalPilot: ${ready} changes are ready to review.`, 'Open').then((a) => { if (a) vscode.commands.executeCommand('localpilot.chat.focus'); });
+}
+
+function removeQueued(id) {
+  const i = state.queue.findIndex((t) => t.id === id);
+  if (i < 0) return;
+  state.queue.splice(i, 1);
+  state.history.update(id, { status: 'cancelled' });
+  state.chat.post({ type: 'turnRemoved', id });
+  state.queue.forEach((t, k) => state.chat.post({ type: 'queuePos', id: t.id, position: k + (state.current ? 2 : 1) }));
+  pushStatus();
+}
+
+function hintFor(e) {
+  const m = String(e.message);
+  if (/ECONNREFUSED/.test(m)) return `Nothing is listening at ${cfg().get('baseUrl')}. Check the URL in settings (LocalPilot: Base Url) and that the model server is up.`;
+  if (/ENOTFOUND|EAI_AGAIN/.test(m)) return 'The model server host name could not be resolved. Are you on the company network / VPN?';
+  if (/certificate|self.signed|UNABLE_TO_VERIFY/i.test(m)) return 'TLS certificate problem. If this is your internal endpoint, turn on "LocalPilot: Allow Self Signed".';
+  if (/HTTP 401|HTTP 403/.test(m)) return 'The server rejected the request. Set LocalPilot: Api Key (or Headers) for your endpoint.';
+  if (/HTTP 404/.test(m)) return 'Wrong path or model name. Run "LocalPilot: Test Model Connection" to see the models the server offers.';
+  if (/timed out/.test(m)) return 'The model took too long. Lower "Context Tokens" / "Max Tokens", or raise "Timeout Sec".';
+  if (/context length|maximum context|too long/i.test(m)) return 'Prompt too big for the model. Lower "LocalPilot: Context Tokens".';
+  return '';
+}
+
+// ---------------------------------------------------------------- writing files
+async function readCurrent(abs) {
+  const open = vscode.workspace.textDocuments.find((d) => d.uri.fsPath === abs && !d.isClosed);
+  if (open) return open.getText();
+  try { return fs.readFileSync(abs, 'utf8'); } catch { return null; }
+}
+
+/** Write [{rel, text|null}] as one undoable workspace edit and save. */
+async function writeFiles(changes) {
+  const root = rootFolder();
+  const edit = new vscode.WorkspaceEdit();
+  for (const c of changes) {
+    const uri = vscode.Uri.file(path.join(root, c.rel));
+    const exists = fs.existsSync(uri.fsPath);
+    if (c.text === null) { if (exists) edit.deleteFile(uri, { ignoreIfNotExists: true }); continue; }
+    if (!exists) { edit.createFile(uri, { ignoreIfExists: true }); edit.insert(uri, new vscode.Position(0, 0), c.text); continue; }
+    const doc = await vscode.workspace.openTextDocument(uri);
+    edit.replace(uri, new vscode.Range(doc.positionAt(0), doc.positionAt(doc.getText().length)), c.text);
+  }
+  if (!(await vscode.workspace.applyEdit(edit))) throw new Error('VS Code refused the edit');
+  for (const c of changes) {
+    if (c.text === null) continue;
+    const d = vscode.workspace.textDocuments.find((x) => x.uri.fsPath === path.join(root, c.rel));
+    if (d && !d.isClosed) await d.save();
+  }
+  for (const c of changes) {
+    const abs = path.join(root, c.rel);
+    try { if (fs.existsSync(abs)) state.index.indexFile(c.rel, fs.statSync(abs)); else state.index._removeFile(c.rel); } catch { /* ignore */ }
+  }
+  state.index.save();
+  state.screens = null;
+}
+
+// ---------------------------------------------------------------- apply / revert
+async function applyProposal(id, thenRun) {
+  const root = rootFolder();
+  const entry = state.history.get(id);
+  const snap = state.history.snapshot(id);
+  if (!entry || !snap) { vscode.window.showWarningMessage('That proposal is no longer available.'); return; }
+  if (entry.status === 'applied') { vscode.window.showInformationMessage('Already applied.'); return; }
+  const actual = [];
+  const skipped = [];
+  for (const f of snap.files) {
+    const current = await readCurrent(path.join(root, f.rel));
+    let after = f.after;
+    const expected = f.before === null ? null : f.before;
+    if (current !== expected) {
+      // the file changed since the model read it (another queued change, or your own edit):
+      // re-apply this request's edit blocks onto the current text
+      const blocks = parseEdits(snap.answer || '').blocks.filter((b) => state.index.resolvePath(b.file) === f.rel || b.file === f.rel);
+      const again = computeEdits(root, blocks, (p) => state.index.resolvePath(p)).files.find((x) => x.rel === f.rel);
+      if (!again || again.failed.length) { skipped.push(f.rel); continue; }
+      after = again.proposed;
+    }
+    actual.push({ rel: f.rel, before: current, after });
+  }
+  if (!actual.length) {
+    vscode.window.showWarningMessage(`Could not apply: ${skipped.join(', ')} changed too much since the model read it. Use Re-run.`);
+    return;
+  }
+  await writeFiles(actual.map((a) => ({ rel: a.rel, text: a.after })));
+  state.history.saveSnapshot(id, actual, { answer: snap.answer });
+  const git = state.git.ok ? state.git.recordStep(entry.query, actual) : null;
+  state.history.update(id, { status: 'applied', appliedAt: Date.now(), commit: git && git.commit, branch: git && git.branch, skipped });
+  if (git && git.error) state.log.appendLine('[git] ' + git.error);
+  state.chat.post({ type: 'applied', id, files: actual.map((a) => a.rel), skipped, commit: git && git.commit ? git.commit.slice(0, 7) : null, branch: git && git.branch });
+  if (skipped.length) vscode.window.showWarningMessage(`Applied, but skipped ${skipped.join(', ')} (changed since). Re-run for those.`);
+  const first = actual[0];
+  revealChange(path.join(root, first.rel), first.before || '', first.after);
+  pushStatus();
+  postHistory();
+  if (thenRun) await runApp();
+}
+
+async function revealChange(abs, before, after) {
+  try {
+    const a = before.split('\n'), b = after.split('\n');
+    let i = 0; while (i < a.length && i < b.length && a[i] === b[i]) i++;
+    const doc = await vscode.workspace.openTextDocument(abs);
+    const ed = await vscode.window.showTextDocument(doc, { preview: true, preserveFocus: true });
+    const pos = new vscode.Position(Math.min(i, doc.lineCount - 1), 0);
+    ed.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
+    ed.selection = new vscode.Selection(pos, pos);
+  } catch { /* the file may be gone */ }
+}
+
+/** Roll back one applied request, even if later requests changed the same files (3-way). */
+async function revertEntry(id) {
+  const entry = state.history.get(id);
+  if (!entry || entry.status !== 'applied') { vscode.window.showInformationMessage('Only applied changes can be reverted.'); return; }
+  const plan = state.history.revertPlan(id);
+  const clean = plan.filter((p) => p.ok && !p.already);
+  const conflicts = plan.filter((p) => p.conflict);
+  if (conflicts.length) {
+    const msg = `Later edits overlap this change in ${conflicts.map((c) => c.rel).join(', ')}. ` +
+      (clean.length ? `Revert the other ${clean.length} file(s) only?` : 'Nothing can be reverted automatically.');
+    const choice = clean.length ? await vscode.window.showWarningMessage(msg, { modal: true }, 'Revert clean files') : (vscode.window.showWarningMessage(msg), null);
+    if (choice !== 'Revert clean files') return;
+  }
+  if (!clean.length) {
+    state.history.update(id, { status: 'reverted', revertedAt: Date.now() });
+    state.chat.post({ type: 'reverted', id, files: [] }); postHistory(); pushStatus();
+    return;
+  }
+  const root = rootFolder();
+  const befores = [];
+  for (const c of clean) befores.push({ rel: c.rel, before: await readCurrent(path.join(root, c.rel)), after: c.text });
+  await writeFiles(clean.map((c) => ({ rel: c.rel, text: c.text })));
+  const git = state.git.ok ? state.git.recordStep('Revert: ' + entry.query, befores) : null;
+  state.history.update(id, { status: conflicts.length ? 'partly reverted' : 'reverted', revertedAt: Date.now(), revertCommit: git && git.commit });
+  state.chat.post({ type: 'reverted', id, files: clean.map((c) => c.rel) });
+  pushStatus();
+  postHistory();
+}
+
+async function undoLast() {
+  const last = lastApplied();
+  if (!last) { vscode.window.showInformationMessage('Nothing to undo.'); return; }
+  await revertEntry(last.id);
+}
+
+async function showDiff(id, rel) {
+  const snap = state.history.snapshot(id);
+  const f = snap && snap.files.find((x) => x.rel === rel);
+  if (!f) return;
+  const entry = state.history.get(id) || {};
+  const kb = `${id}/before/${rel}`, ka = `${id}/after/${rel}`;
+  state.provider.set(kb, f.before || '');
+  state.provider.set(ka, f.after || '');
+  const label = entry.status === 'applied' || entry.status === 'reverted' ? 'before ↔ after' : 'now ↔ proposal';
+  await vscode.commands.executeCommand('vscode.diff', vscode.Uri.parse(`${SCHEME}:/${kb}`), vscode.Uri.parse(`${SCHEME}:/${ka}`), `${path.basename(rel)} · ${label}`, { preview: true });
+}
+
+function postHistory() {
+  if (!state.history) return;
+  state.chat.post({ type: 'history', items: state.history.list(150).map((e) => ({
+    id: e.id, time: e.time, query: e.query, status: e.status, files: e.files || [], screen: e.screen ? e.screen.name : null,
+    activeFile: e.activeFile, commit: e.commit ? e.commit.slice(0, 7) : null, branch: e.branch, ms: e.ms, error: e.error,
+  })) });
+}
+
+// ---------------------------------------------------------------- screens
+function getScreens() {
+  if (!state.screens) state.screens = state.index ? findScreens(state.index) : [];
+  return state.screens;
+}
+
+async function pickScreenQuick() {
+  const screens = getScreens();
+  if (!screens.length) { vscode.window.showInformationMessage('No screens found yet. Is the index built?'); return; }
+  const pick = await vscode.window.showQuickPick(screens.map((s) => ({
+    label: s.name, description: `${s.platform} · ${s.kind}${s.route ? ' · ' + s.route : ''}`, detail: s.file, s,
+  })), { placeHolder: 'Which screen are you working on?', matchOnDescription: true, matchOnDetail: true });
+  if (pick) { state.chat.post({ type: 'screenPicked', screen: pick.s }); vscode.commands.executeCommand('localpilot.chat.focus'); }
+}
+
+// ---------------------------------------------------------------- run loop
+async function ensureRunCommand() { return cfg().get('runCommand') || setRunCommand(); }
+
+async function setRunCommand() {
+  const root = rootFolder();
+  const sugg = root ? suggestRunCommands(root) : [];
+  const items = [...sugg.map((s) => ({ label: s.label, detail: s.command })), { label: '$(edit) Type a command…', detail: '' }];
+  const pick = await vscode.window.showQuickPick(items, { placeHolder: 'How do you build & run this app?' });
+  if (!pick) return null;
+  const cmd = await vscode.window.showInputBox({ prompt: 'Run command (runs in a login shell in the workspace folder)', value: pick.detail || cfg().get('runCommand') || '' });
+  if (!cmd) return null;
+  await cfg().update('runCommand', cmd, vscode.ConfigurationTarget.Workspace);
+  pushStatus();
+  return cmd;
+}
+
+async function runApp() {
+  const cmd = await ensureRunCommand();
+  if (!cmd) return;
+  const cwd = path.join(rootFolder(), cfg().get('runCwd') || '');
+  state.runOut.clear();
+  state.runOut.appendLine(`$ ${cmd}\n`);
+  state.chat.post({ type: 'runStart', command: cmd });
+  await state.runner.start(cmd, cwd);
+  pushStatus();
+}
+
+function setupRunner() {
+  let buf = '', timer = null;
+  state.runner.on('output', (t) => {
+    state.runOut.append(t);
+    buf += t;
+    if (!timer) timer = setTimeout(() => { state.chat.post({ type: 'runOutput', text: buf }); buf = ''; timer = null; }, 200);
+  });
+  state.runner.on('exit', (code, sig) => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (buf) { state.chat.post({ type: 'runOutput', text: buf }); buf = ''; }
+    state.chat.post({ type: 'runExit', code, signal: sig, hasErrors: state.runner.hasErrors() });
+    pushStatus();
+  });
+}
+
+function fixLastError() {
+  const text = state.runner.errorExcerpt();
+  if (!text.trim()) { vscode.window.showInformationMessage('No run output yet. Run the app first.'); return; }
+  enqueue('Fix the error shown in the run output.', { errorText: text, useEditor: false });
+}
+
+// ---------------------------------------------------------------- messages from the panel
+async function onMessage(m) {
+  switch (m.type) {
+    case 'ask':
+      if (!state.queue.length && !state.current) state.queueStartedAt = Date.now();
+      else if (!state.queueStartedAt) state.queueStartedAt = Date.now();
+      for (const q of (m.batch ? m.text.split(/\n+/).map((x) => x.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '').trim()).filter(Boolean) : [m.text])) {
+        enqueue(q, { useEditor: m.useEditor !== false, screen: m.screen || null });
+      }
+      return;
+    case 'cancel': if (state.current) state.current.abort.abort(); return;
+    case 'queueRemove': return removeQueued(m.id);
+    case 'queuePause': state.paused = !state.paused; pushStatus(); if (!state.paused) processQueue(); return;
+    case 'queueClear': for (const t of [...state.queue]) removeQueued(t.id); return;
+    case 'apply': return applyProposal(m.id, !!m.run);
+    case 'reject': state.history.update(m.id, { status: 'rejected' }); state.chat.post({ type: 'rejected', id: m.id }); postHistory(); return;
+    case 'diff': return showDiff(m.id, m.file);
+    case 'revert': return revertEntry(m.id);
+    case 'rerun': {
+      const e = state.history.get(m.id);
+      if (e) enqueue(e.query, { activeFile: e.activeFile || undefined, useEditor: !!e.activeFile, screen: e.screen || null });
+      return;
+    }
+    case 'historyDelete': state.history.remove(m.id); postHistory(); return;
+    case 'getHistory': return postHistory();
+    case 'getScreens': state.chat.post({ type: 'screens', screens: getScreens() }); return;
+    case 'open': {
+      const doc = await vscode.workspace.openTextDocument(path.join(rootFolder(), m.file));
+      const ed = await vscode.window.showTextDocument(doc);
+      if (m.line) { const p = new vscode.Position(m.line - 1, 0); ed.selection = new vscode.Selection(p, p); ed.revealRange(new vscode.Range(p, p), vscode.TextEditorRevealType.InCenter); }
+      return;
+    }
+    case 'run': return runApp();
+    case 'stop': await state.runner.stop(); pushStatus(); return;
+    case 'fix': return fixLastError();
+    case 'reindex': return buildIndex(true);
+    case 'undo': return undoLast();
+    case 'newChat': if (state.agent) state.agent.resetHistory(); return;
+    case 'setRun': return setRunCommand();
+    case 'ping': return testConnection();
+    case 'showRunLog': state.runOut.show(true); return;
+    case 'gitLog': return showGitLog();
+    case 'settings': return vscode.commands.executeCommand('workbench.action.openSettings', 'localPilot');
+    case 'ready': pushStatus(); postHistory(); return;
+  }
+}
+
+async function showGitLog() {
+  if (!state.git.ok) { vscode.window.showInformationMessage('Git safety net is off: ' + state.git.reason + '. History-panel revert still works.'); return; }
+  const steps = state.git.log(30);
+  state.log.clear();
+  state.log.appendLine(`Steps on ${state.git.shadowName()} (your branch is untouched):\n`);
+  for (const s of steps) state.log.appendLine(`${s.sha.slice(0, 7)}  ${new Date(s.time).toLocaleString()}  ${s.subject}`);
+  state.log.appendLine(`\nInspect:  git log -p ${state.git.shadowName()}\nRestore a file from a step:  git checkout <sha> -- path/to/File`);
+  state.log.show(true);
+}
+
+async function testConnection() {
+  const llm = makeLlm();
+  try {
+    const r = await llm.ping();
+    const model = cfg().get('model');
+    const found = !r.models.length || r.models.includes(model);
+    state.chat.post({ type: 'info', text: `Connected (${r.style} API). Models: ${r.models.join(', ') || '(server did not list)'}${found ? '' : `\n⚠ "${model}" is not in that list — set LocalPilot: Model to one of them.`}` });
+    if (!found && r.models.length) {
+      const pick = await vscode.window.showQuickPick(r.models, { placeHolder: `"${model}" not found on the server. Pick the model to use:` });
+      if (pick) { await cfg().update('model', pick, vscode.ConfigurationTarget.Global); pushStatus(); }
+    }
+  } catch (e) {
+    state.chat.post({ type: 'error', text: 'Connection failed: ' + e.message, hint: hintFor(e) });
+  }
+}
+
+// ---------------------------------------------------------------- activate
+function activate(context) {
+  const root = rootFolder();
+  state = {
+    index: root ? new CodeIndex(root, { walk: { exclude: cfg().get('exclude') || [] } }) : null,
+    history: root ? new History(root) : null,
+    git: root ? new GitSafe(root) : { ok: false, reason: 'no folder' },
+    agent: null, current: null, queue: [], paused: false, indexing: false, embedding: null, screens: null,
+    runner: new Runner(),
+    log: vscode.window.createOutputChannel('LocalPilot'),
+    runOut: vscode.window.createOutputChannel('LocalPilot Run'),
+    provider: new ProposedProvider(),
+    statusItem: vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50),
+  };
+  state.chat = new ChatView(context);
+  state.statusItem.command = 'localpilot.focus';
+  state.statusItem.show();
+  setupRunner();
+
+  const ask = (q) => enqueue(q);
+  context.subscriptions.push(
+    state.log, state.runOut, state.statusItem,
+    vscode.workspace.registerTextDocumentContentProvider(SCHEME, state.provider),
+    vscode.window.registerWebviewViewProvider('localpilot.chat', state.chat, { webviewOptions: { retainContextWhenHidden: true } }),
+    vscode.commands.registerCommand('localpilot.focus', () => vscode.commands.executeCommand('localpilot.chat.focus')),
+    vscode.commands.registerCommand('localpilot.askSelection', async () => {
+      await vscode.commands.executeCommand('localpilot.chat.focus');
+      const q = await vscode.window.showInputBox({ prompt: 'What should LocalPilot do with the selected code?' });
+      if (q) ask(q);
+    }),
+    vscode.commands.registerCommand('localpilot.pickScreen', pickScreenQuick),
+    vscode.commands.registerCommand('localpilot.reindex', () => buildIndex(true)),
+    vscode.commands.registerCommand('localpilot.run', runApp),
+    vscode.commands.registerCommand('localpilot.stop', async () => { await state.runner.stop(); pushStatus(); }),
+    vscode.commands.registerCommand('localpilot.fix', fixLastError),
+    vscode.commands.registerCommand('localpilot.setRunCommand', setRunCommand),
+    vscode.commands.registerCommand('localpilot.testConnection', async () => { await vscode.commands.executeCommand('localpilot.chat.focus'); testConnection(); }),
+    vscode.commands.registerCommand('localpilot.undoLast', undoLast),
+    vscode.commands.registerCommand('localpilot.showSteps', showGitLog),
+    vscode.workspace.onDidChangeConfiguration((e) => { if (e.affectsConfiguration('localPilot')) pushStatus(); }),
+    { dispose: () => { state.runner.stop(); if (state.embedding) state.embedding.cancelled = true; } },
+  );
+
+  if (state.index) {
+    const w = vscode.workspace.createFileSystemWatcher('**/*');
+    w.onDidChange(scheduleReindex); w.onDidCreate(scheduleReindex); w.onDidDelete(scheduleReindex);
+    context.subscriptions.push(w);
+    state.index.load();
+    setTimeout(() => buildIndex(false), 300);
+  }
+}
+
+function deactivate() { if (state) return state.runner.stop(); }
+
+module.exports = { activate, deactivate };
