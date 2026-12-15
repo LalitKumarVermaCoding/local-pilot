@@ -7,6 +7,7 @@ const { buildContext } = require('./retriever');
 const { parseEdits, computeEdits } = require('./edits');
 const { stripThinking } = require('./llm');
 const { findScreens, matchScreen } = require('./screens');
+const { skillBlock } = require('./skill');
 
 const SYSTEM_PROMPT = `You are a precise coding assistant working inside the user's repository (Android, iOS, React/web).
 You only see the code excerpts given to you. Make the smallest change that does what the user asks.
@@ -76,7 +77,8 @@ class Agent {
     const pinned = [...(req.pinned || [])];
     if (req.screen && req.screen.file && !pinned.includes(req.screen.file)) pinned.unshift(req.screen.file);
     const ctx = buildContext(this.index, { ...req, pinned, queryVec }, { budgetTokens: this.settings.budgetTokens });
-    on({ type: 'context', reasons: ctx.reasons, usedTokens: ctx.usedTokens, budgetTokens: ctx.budgetTokens });
+    const sk = typeof this.settings.skill === 'function' ? this.settings.skill() : this.settings.skill;
+    on({ type: 'context', reasons: ctx.reasons, usedTokens: ctx.usedTokens, budgetTokens: ctx.budgetTokens, skillTokens: sk ? sk.tokens : 0 });
 
     let userMsg = `Code from the repository:\n\n${renderContext(ctx)}`;
     if (req.errorText) userMsg += `### Output from the last run\n\`\`\`\n${req.errorText.slice(-3000)}\n\`\`\`\n\n`;
@@ -86,7 +88,8 @@ class Agent {
     if (req.extraInstructions) userMsg += `\n\n${req.extraInstructions}`;
     if (this.settings.noThink) userMsg += '\n/no_think';
 
-    const messages = [{ role: 'system', content: SYSTEM_PROMPT }, ...this.history.slice(-4), { role: 'user', content: userMsg }];
+    const skill = typeof this.settings.skill === 'function' ? this.settings.skill() : this.settings.skill;
+    const messages = [{ role: 'system', content: SYSTEM_PROMPT + skillBlock(skill) }, ...this.history.slice(-4), { role: 'user', content: userMsg }];
     let answer = '', parsed = null, modelMs = 0, rounds = 0;
     const sentFiles = new Set(ctx.sections.map((s) => s.file));
 

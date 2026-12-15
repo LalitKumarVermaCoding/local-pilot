@@ -273,6 +273,56 @@ function freshRepo() {
     assert.ok(plan[0].text.includes("'#ffffff'") && plan[0].text.includes("'#222222'"));
   });
 
+
+  console.log('Plan mode + coding rules (skill)');
+  const { parsePlan, buildPlanMessages, stepInstructions } = require('../core/planner');
+  const { loadSkill } = require('../core/skill');
+  await t('plan parser: fenced JSON with trailing commas, path resolution, create-before-use ordering', () => {
+    const raw = '```json\n{"goal":"Favourites","steps":[{"title":"Wire screen","details":"route","files":[{"path":"web/src/screens/FavScreen.jsx","action":"modify"},{"path":"App.jsx"}]},{"title":"Create screen","details":"list favs","files":[{"path":"web/src/screens/FavScreen.jsx","action":"create"}]},],}\n```';
+    const p = parsePlan(raw, index);
+    assert.strictEqual(p.goal, 'Favourites');
+    assert.deepStrictEqual(p.steps.map((x) => x.title), ['Create screen', 'Wire screen']);
+    assert.strictEqual(p.steps[0].files[0].action, 'create');
+    assert.strictEqual(p.steps[1].files[0].action, 'modify');
+    assert.strictEqual(p.steps[1].files[1].path, 'web/src/App.jsx');
+    assert.ok(p.steps[1].files[1].exists);
+  });
+  await t('plan parser: markdown fallback when the model ignores JSON', () => {
+    const p = parsePlan('Here is the plan:\n1. Add favourites context\n   keep ids in state\n   Files: web/src/FavContext.jsx (create)\n2. **Heart button** on cards\n   Files: web/src/screens/HomeScreen.jsx', index);
+    assert.strictEqual(p.steps.length, 2);
+    assert.strictEqual(p.steps[1].title, 'Heart button on cards');
+    assert.strictEqual(p.steps[0].files[0].action, 'create');
+  });
+  await t('plan prompt has folder tree, screens, related symbols, a style sample, and the rules', () => {
+    const sk = loadSkill(repo);
+    const m = buildPlanMessages(index, 'add a favourites screen', { screens: findScreens(index), skill: sk });
+    assert.ok(m[1].content.includes('web/src/screens/: ') && m[1].content.includes('### Screens / routes') && m[1].content.includes('### Example of the code style'));
+    assert.ok(m[0].content.includes('Project rules') && m[0].content.includes('## Guardrails'));
+    assert.ok(m[1].content.length < 12000, 'overview stays small: ' + m[1].content.length);
+  });
+  await t('step instructions mark done/current steps and new files', () => {
+    const p = parsePlan('{"goal":"G","steps":[{"title":"A","files":[{"path":"web/src/New.jsx","action":"create"}]},{"title":"B","files":[{"path":"web/src/App.jsx"}]}]}', index);
+    const txt = stepInstructions(p, p.steps[1], new Set([p.steps[0].id]));
+    assert.ok(txt.includes('1. A (done)') && txt.includes('2. B  <-- this step') && txt.includes('Do ONLY this step now: B'));
+    assert.ok(stepInstructions(p, p.steps[0], new Set()).includes('web/src/New.jsx (create — use an empty SEARCH section)'));
+  });
+  await t('skill: built-in best practices when no file; comments stripped; repo + global files merged', () => {
+    const sk = loadSkill(repo);
+    assert.ok(sk.builtin && sk.text.includes('## Guardrails') && !sk.text.includes('<!--') && sk.tokens > 300 && sk.tokens < 2000, sk.tokens);
+    fs.writeFileSync(path.join(repo, 'localpilot-skill.md'), '<!-- note -->\n## Team rules\n- Use MobX stores for state.\n');
+    const g = path.join(repo, 'global-skill.md'); fs.writeFileSync(g, '- Always TypeScript.\n');
+    const sk2 = loadSkill(repo, { globalFile: g });
+    assert.ok(!sk2.builtin && sk2.text.startsWith('- Always TypeScript.') && sk2.text.includes('Use MobX stores') && !sk2.text.includes('note'));
+  });
+  await t('skill text is attached to every edit request (system prompt)', async () => {
+    script('No change.');
+    const ag = new Agent({ index, llm, settings: { budgetTokens: 1500, skill: () => loadSkill(repo) } });
+    await ag.run({ query: 'make the title bigger' });
+    const msgs = mock.state.requests.filter((r) => r.url === '/v1/chat/completions').pop().body.messages;
+    assert.ok(msgs[0].role === 'system' && msgs[0].content.includes('Use MobX stores for state.'));
+    fs.unlinkSync(path.join(repo, 'localpilot-skill.md'));
+  });
+
   console.log('Runner');
   await t('runs a command, captures errors, can be stopped', async () => {
     const r = new Runner();

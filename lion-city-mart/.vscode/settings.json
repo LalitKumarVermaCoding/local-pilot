@@ -1,4 +1,7 @@
 {
   "localPilot.runCommand": "./run.sh",
-  "localPilot.exclude": ["vendor/**"]
+  "localPilot.exclude": [
+    "vendor/**"
+  ],
+  "localPilot.checkCommand": "./run.sh --check"
 }

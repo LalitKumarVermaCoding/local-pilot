@@ -18,6 +18,7 @@ const { LlmClient } = require('./core/llm');
 const { Agent } = require('./core/agent');
 const { unifiedDiff } = require('./core/edits');
 const { Runner } = require('./core/runner');
+const { loadSkill } = require('./core/skill');
 
 const C = process.stdout.isTTY ? { dim: '\x1b[2m', red: '\x1b[31m', green: '\x1b[32m', cyan: '\x1b[36m', yellow: '\x1b[33m', off: '\x1b[0m' } : { dim: '', red: '', green: '', cyan: '', yellow: '', off: '' };
 
@@ -86,7 +87,10 @@ async function main() {
   if (cmd === 'ping') { console.log(await llm.ping()); return; }
 
   const index = openIndex(repo);
-  const agent = new Agent({ index, llm, settings: { budgetTokens: cfg.budgetTokens, noThink: cfg.noThink, useEmbeddings: !!cfg.embeddingModel } });
+  const skill = () => loadSkill(repo, { globalFile: process.env.LP_SKILL });
+  const sk = skill();
+  console.log(`${C.dim}rules: ${sk.builtin ? 'built-in best practices' : sk.sources.map((x) => x.file).join(' + ')} (~${sk.tokens} tokens per request)${C.off}`);
+  const agent = new Agent({ index, llm, settings: { budgetTokens: cfg.budgetTokens, noThink: cfg.noThink, useEmbeddings: !!cfg.embeddingModel, skill } });
   if (cfg.embeddingModel) {
     const n = await index.embedMissing((t) => llm.embed(t), { onProgress: (a, b) => process.stdout.write(`\rembedding ${a}/${b}`) });
     if (n) { index.save(); console.log(); }

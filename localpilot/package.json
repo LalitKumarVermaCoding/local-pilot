@@ -2,7 +2,7 @@
   "name": "localpilot",
   "displayName": "LocalPilot",
   "description": "Chat-to-code assistant for a locally hosted model (Qwen etc.): local RAG over your repo, reviewable edits, run & fix loop. No external services, no dependencies.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "singaporesdk",
   "license": "MIT",
   "engines": {
@@ -80,6 +80,10 @@
       {
         "command": "localpilot.undoLast",
         "title": "LocalPilot: Revert Last Applied Change"
+      },
+      {
+        "command": "localpilot.editSkill",
+        "title": "LocalPilot: Edit Coding Rules (localpilot-skill.md)"
       }
     ],
     "keybindings": [
@@ -218,6 +222,21 @@
           "type": "boolean",
           "default": false,
           "description": "Restart the run command automatically after edits are applied."
+        },
+        "localPilot.checkCommand": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Quick build check used by **Plan mode** after each step (optional), e.g. `npx tsc --noEmit`, `npm run lint`, `./gradlew compileDebugKotlin`, `xcodebuild -scheme App build`, `./run.sh --check`. If it fails, LocalPilot asks the model for one fix before pausing the plan."
+        },
+        "localPilot.useSkill": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Send the project rules in `localpilot-skill.md` (coding style, architecture, guardrails) with every request. If the repo has no such file, built-in best practices are used."
+        },
+        "localPilot.globalSkillFile": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Optional personal rules file sent before the repo's `localpilot-skill.md`, e.g. `~/localpilot-skill.md`."
         }
       }
     }

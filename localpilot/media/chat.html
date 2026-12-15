@@ -16,6 +16,7 @@
     <button id="btnNew" class="icon" title="New chat (forget follow-up history)">＋</button>
     <button id="btnMore" class="icon" title="More">⋯</button>
     <div id="menu" hidden>
+      <button data-cmd="skill">Edit coding rules (localpilot-skill.md)</button>
       <button data-cmd="ping">Test model connection</button>
       <button data-cmd="reindex">Rebuild code index</button>
       <button data-cmd="setRun">Set run command…</button>
@@ -58,6 +59,9 @@
   </div>
 
   <div id="composer">
+    <div id="moderow">
+      <button id="modeEdit" class="seg on" title="Ask for a change; it is proposed as a diff">✎ Edit</button><button id="modePlan" class="seg" title="Describe a feature; LocalPilot plans the steps first, you edit the plan, then it builds step by step">🗺 Plan</button>
+    </div>
     <div id="ctxrow">
       <button id="screenChip" class="chip" title="Pick the screen you are working on">📱 Screen: any ▾</button>
       <button id="screenClear" class="chip x" title="Clear screen" hidden>✕</button>

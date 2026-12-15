@@ -98,3 +98,32 @@ textarea:focus { outline: 1px solid var(--vscode-focusBorder); }
 .srow { display: flex; align-items: center; gap: 4px; padding: 3px 4px; border-radius: 3px; cursor: pointer; }
 .srow:hover { background: var(--vscode-list-hoverBackground, #2a2d2e); }
 .sname { font-weight: 600; }
+
+/* plan mode */
+#moderow { display: flex; margin-bottom: 6px; }
+.seg { border-radius: 0; padding: 3px 12px; font-size: .9em; }
+.seg:first-child { border-radius: 4px 0 0 4px; } .seg:last-child { border-radius: 0 4px 4px 0; }
+.seg.on { color: var(--vscode-button-foreground); background: var(--vscode-button-background); }
+body.plan-mode textarea { outline: 1px solid var(--vscode-textLink-foreground); }
+.plancard { border: 1px solid var(--vscode-textLink-foreground); border-radius: 6px; padding: 8px; margin-top: 6px; }
+.plancard .goal { width: 100%; box-sizing: border-box; font-weight: 600; margin-bottom: 6px; }
+.plancard input[type=text], .plancard textarea { font: inherit; color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border, transparent); border-radius: 3px; padding: 3px 5px; }
+.plancard textarea { width: 100%; box-sizing: border-box; resize: vertical; font-size: .9em; min-height: 34px; }
+.plancard input:disabled, .plancard textarea:disabled { opacity: .85; background: transparent; border-color: transparent; }
+.pstep { border-top: 1px solid var(--vscode-panel-border); padding: 6px 0; }
+.pstep.off { opacity: .45; }
+.pstep .row1 { display: flex; align-items: center; gap: 5px; }
+.pstep .num { width: 18px; text-align: right; opacity: .7; }
+.pstep .title { flex: 1; min-width: 0; font-weight: 600; }
+.pstep .st { font-size: .8em; white-space: nowrap; padding: 1px 6px; border-radius: 9px; background: var(--vscode-input-background); }
+.st.applied { color: var(--vscode-gitDecoration-addedResourceForeground, #3fb950); }
+.st.running, .st.checking, .st.fixing { color: var(--vscode-textLink-foreground); }
+.st.review { color: #fff; background: var(--vscode-button-background); }
+.st.failed, .st.rejected { color: var(--vscode-editorWarning-foreground); }
+.pstep .files { font-size: .85em; margin-top: 3px; display: flex; gap: 4px; align-items: center; }
+.pstep .files input { flex: 1; font-size: .95em; }
+.pstep .mini { padding: 0 5px; font-size: .85em; }
+.pstep .serr { color: var(--vscode-editorWarning-foreground); font-size: .85em; margin-top: 3px; }
+.plancard .opts { display: flex; flex-direction: column; gap: 3px; margin: 8px 0 4px; font-size: .88em; }
+.plancard .notes { font-size: .88em; color: var(--vscode-editorWarning-foreground); margin: 4px 0; }
+.plancard .pstatus { font-size: .88em; margin-top: 6px; }

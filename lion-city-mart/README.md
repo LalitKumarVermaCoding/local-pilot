@@ -26,7 +26,12 @@ This is a small React shop with 8 screens. It runs with **no npm install and no 
 | `/settings` | SettingsScreen | ⚙ |
 | `*` | NotFoundScreen | |
 
+## Coding rules
+`localpilot-skill.md` holds the project rules (no npm packages, our tiny router, theme.js, where screens go) plus general best practices. LocalPilot sends it with every request. Edit it to see the model follow different rules.
+
 ## Things to try with LocalPilot
+**Plan mode** (🗺 Plan, under the chat). Try *"add a favourites feature: heart button on each dish, a favourites page and a link in the header"*. Edit the steps, tick *Build check* (`./run.sh --check`, already set in `.vscode/settings.json`), then **Build it**.
+
 **Simple, one file**
 - "make the login button blue" (LoginScreen has a hard-coded `#333333`)
 - "on the menu page, add a sort by price dropdown" (should auto-pick ProductsScreen through the "Menu" label)

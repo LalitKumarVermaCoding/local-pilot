@@ -72,6 +72,7 @@ const vscode = {
     createFileSystemWatcher: () => ({ onDidChange() {}, onDidCreate() {}, onDidDelete() {}, dispose() {} }),
     registerTextDocumentContentProvider: (s, p) => { vscode._provider = p; return { dispose() {} }; },
     onDidChangeConfiguration: () => ({ dispose() {} }),
+    onDidSaveTextDocument: () => ({ dispose() {} }),
   },
   window: {
     activeTextEditor: null,
@@ -250,6 +251,72 @@ const waitFor = async (pred, ms = 8000) => { const t = Date.now(); while (Date.n
   const { History } = require('../core/history');
   assert.ok(new History(repo).entries.length >= 9);
   console.log('  ✔ history persisted in .localpilot/');
+
+
+  // ---- plan mode: manual review
+  posted.length = 0; mock.state.queue.length = 0;
+  mock.state.queue.push(
+    '{"goal":"Favourite button on the home screen","steps":[' +
+      '{"title":"Use the FavButton on HomeScreen","details":"import and render next to the greeting","files":[{"path":"web/src/screens/HomeScreen.jsx","action":"modify"},{"path":"web/src/components/FavButton.jsx","action":"modify"}]},' +
+      '{"title":"Create FavButton component","details":"heart toggle button","files":[{"path":"web/src/components/FavButton.jsx","action":"create"}]}]}',
+    'web/src/components/FavButton.jsx\n<<<<<<< SEARCH\n=======\nexport function FavButton({ on, onToggle }) {\n  return <button onClick={onToggle}>{on ? \'♥\' : \'♡\'}</button>;\n}\n>>>>>>> REPLACE',
+    'web/src/screens/HomeScreen.jsx\n<<<<<<< SEARCH\nimport { colors } from \'../theme\';\n=======\nimport { colors } from \'../theme\';\nimport { FavButton } from \'../components/FavButton\';\n>>>>>>> REPLACE\n\nweb/src/screens/HomeScreen.jsx\n<<<<<<< SEARCH\n      <h2>Hello {user.name}</h2>\n=======\n      <h2>Hello {user.name} <FavButton on={false} onToggle={() => {}} /></h2>\n>>>>>>> REPLACE');
+  await msgHandler({ type: 'plan', text: 'add a favourite heart button on the home screen' });
+  const planMsg = await waitFor((m) => m.type === 'planState');
+  const plan = planMsg.plan;
+  assert.deepStrictEqual(plan.steps.map((x) => x.title), ['Create FavButton component', 'Use the FavButton on HomeScreen'], 'reordered: create before use');
+  const planReq = mock.state.requests.filter((r) => r.url === '/v1/chat/completions').pop().body.messages;
+  assert.ok(planReq[0].content.includes('## Guardrails'), 'rules attached to planner');
+  // user edits step 2 in the panel
+  plan.steps[1].details += ' (put it after the name)';
+  await msgHandler({ type: 'planSave', plan: { id: plan.id, goal: plan.goal, steps: plan.steps } });
+  await msgHandler({ type: 'planRun', planId: plan.id, autoApply: false, check: false });
+  const s1 = await waitFor((m) => m.type === 'turnDone' && posted.some((q) => q.type === 'turnQueued' && q.id === m.id && /Plan step 1\/2/.test(q.plan)), 15000);
+  const step1Req = mock.state.requests.filter((r) => r.url === '/v1/chat/completions').pop().body.messages;
+  assert.ok(step1Req[step1Req.length - 1].content.includes('Do ONLY this step now: Create FavButton component'));
+  assert.ok(step1Req[0].content.includes('Project rules'), 'rules attached to step');
+  assert.ok(!posted.some((q) => q.type === 'turnQueued' && /Plan step 2\/2/.test(q.plan || '')), 'step 2 waits for review of step 1');
+  await msgHandler({ type: 'apply', id: s1.id });
+  const s2 = await waitFor((m) => m.type === 'turnDone' && posted.some((q) => q.type === 'turnQueued' && q.id === m.id && /Plan step 2\/2/.test(q.plan)), 15000);
+  const step2Req = mock.state.requests.filter((r) => r.url === '/v1/chat/completions').pop().body.messages;
+  assert.ok(step2Req[step2Req.length - 1].content.includes('### web/src/components/FavButton.jsx'), 'file created in step 1 is in step 2 context');
+  assert.ok(step2Req[step2Req.length - 1].content.includes('(put it after the name)'), 'user edit used');
+  await msgHandler({ type: 'apply', id: s2.id });
+  const doneState = await waitFor((m) => m.type === 'planState' && m.plan.id === plan.id && m.plan.status === 'done');
+  assert.ok(doneState.plan.steps.every((x) => x.status === 'applied'));
+  assert.ok(fs.readFileSync(path.join(repo, 'web/src/screens/HomeScreen.jsx'), 'utf8').includes('<FavButton on={false}'));
+  assert.ok(fs.existsSync(path.join(repo, 'web/src/components/FavButton.jsx')));
+  console.log('  ✔ plan mode: plan → user edit → step 1 (new file) reviewed → step 2 sees it → done');
+
+  // ---- plan mode: auto-apply + build check + automatic fix
+  posted.length = 0; mock.state.queue.length = 0;
+  settings.checkCommand = 'if grep -q BROKEN web/src/screens/HomeScreen.jsx; then echo "web/src/screens/HomeScreen.jsx:7: error: BROKEN marker"; exit 1; fi; echo check ok';
+  mock.state.queue.push(
+    '{"goal":"Better empty text","steps":[{"title":"Reword the orders text","details":"friendlier","files":[{"path":"web/src/screens/HomeScreen.jsx","action":"modify"}]}]}',
+    'web/src/screens/HomeScreen.jsx\n<<<<<<< SEARCH\n      <p>Your orders will appear here.</p>\n=======\n      <p>Your orders will appear here. BROKEN</p>\n>>>>>>> REPLACE',
+    'web/src/screens/HomeScreen.jsx\n<<<<<<< SEARCH\n      <p>Your orders will appear here. BROKEN</p>\n=======\n      <p>Your recent orders will show up here.</p>\n>>>>>>> REPLACE');
+  await msgHandler({ type: 'plan', text: 'make the empty orders text friendlier' });
+  const p2 = (await waitFor((m) => m.type === 'planState' && m.plan.status === 'draft')).plan;
+  await msgHandler({ type: 'planRun', planId: p2.id, autoApply: true, check: true });
+  const done2 = await waitFor((m) => m.type === 'planState' && m.plan.id === p2.id && m.plan.status === 'done', 20000);
+  const home = fs.readFileSync(path.join(repo, 'web/src/screens/HomeScreen.jsx'), 'utf8');
+  assert.ok(home.includes('Your recent orders will show up here.') && !home.includes('BROKEN'), home);
+  assert.ok(posted.some((m) => m.type === 'turnQueued' && /fix/.test(m.plan || '')), 'fix task queued');
+  assert.ok(posted.some((m) => m.type === 'runOutput' && m.text.includes('BROKEN marker')) && posted.some((m) => m.type === 'runOutput' && m.text.includes('check ok')));
+  assert.strictEqual(done2.plan.steps[0].taskIds.length, 2);
+  console.log('  ✔ plan mode: auto-apply → build check fails → automatic fix → check passes → done');
+
+  // ---- coding rules file
+  await commands['localpilot.editSkill']();
+  assert.ok(fs.existsSync(path.join(repo, 'localpilot-skill.md')));
+  fs.appendFileSync(path.join(repo, 'localpilot-skill.md'), '\n- TEAM RULE: prefix all test ids with qa-\n');
+  mock.state.queue.push('No change.');
+  posted.length = 0;
+  await msgHandler({ type: 'ask', text: 'tweak the footer', useEditor: false });
+  await waitFor((m) => m.type === 'turnDone');
+  const sys = mock.state.requests.filter((r) => r.url === '/v1/chat/completions').pop().body.messages[0].content;
+  assert.ok(sys.includes('TEAM RULE: prefix all test ids with qa-'), 'edited rules used immediately');
+  console.log('  ✔ coding rules: file created from template, edits apply to the very next request');
 
   await ext.deactivate();
   await mock.close();

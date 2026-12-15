@@ -15,6 +15,23 @@ const { globToRegExp, DEFAULT_EXTS } = require('./core/walker');
 const { History } = require('./core/history');
 const { GitSafe } = require('./core/gitsafe');
 const { findScreens } = require('./core/screens');
+const { loadSkill, ensureSkillFile, FILE_NAME: SKILL_FILE } = require('./core/skill');
+
+/** Project rules sent with every request (re-read each time, so edits apply immediately). */
+function currentSkill() {
+  try { return loadSkill(rootFolder(), { globalFile: cfg().get('globalSkillFile') }); } catch { return null; }
+}
+
+async function openSkill() {
+  const root = rootFolder();
+  if (!root) return;
+  const created = !fs.existsSync(path.join(root, SKILL_FILE));
+  const p = ensureSkillFile(root);
+  const doc = await vscode.workspace.openTextDocument(p);
+  await vscode.window.showTextDocument(doc);
+  if (created) vscode.window.showInformationMessage(`Created ${SKILL_FILE} with best-practice defaults. Edit it: it is sent with every request. Commit it to share with your team.`);
+  pushStatus();
+}
 
 const SCHEME = 'localpilot-proposed';
 
@@ -43,7 +60,7 @@ function makeAgent() {
   const prevHistory = state.agent ? state.agent.history : [];
   state.agent = new Agent({
     index: state.index, llm: makeLlm(),
-    settings: { budgetTokens: c.get('contextTokens'), noThink: c.get('noThink'), useEmbeddings: !!c.get('embeddingModel'), screens: () => getScreens() },
+    settings: { budgetTokens: c.get('contextTokens'), noThink: c.get('noThink'), useEmbeddings: !!c.get('embeddingModel'), screens: () => getScreens(), skill: c.get('useSkill') === false ? null : currentSkill },
   });
   state.agent.history = prevHistory;
 }
@@ -163,7 +180,8 @@ function pushStatus() {
     type: 'state',
     indexing: !!state.indexing, files: s.files, chunks: s.chunks, embedded: s.embedded, embedProgress: state.embedProgress,
     model: c.get('model'), baseUrl: c.get('baseUrl'), runCommand: c.get('runCommand'),
-    running: state.runner.running, busy: !!state.current, canUndo: !!lastApplied(),
+    running: state.runner.running, busy: !!state.current, canUndo: !!lastApplied(), planning: !!state.planning,
+    skill: (() => { if (c.get('useSkill') === false) return { off: true }; const k = currentSkill(); return k ? { tokens: k.tokens, builtin: k.builtin, truncated: k.truncated, files: k.sources.map((x) => path.basename(x.file)) } : null; })(),
     queued: state.queue.length, paused: state.paused,
     git: state.git && state.git.ok ? state.git.shadowName() : null, gitReason: state.git ? state.git.reason : 'no folder',
   });
@@ -195,10 +213,11 @@ function enqueue(query, opts = {}) {
   const task = {
     id: 't' + Date.now().toString(36) + (idSeq++).toString(36),
     query, ...ec, screen: opts.screen || null, errorText: opts.errorText || null,
+    pinned: opts.pinned || null, extraInstructions: opts.extraInstructions || null, plan: opts.plan || null,
   };
   state.queue.push(task);
   state.history.add({ id: task.id, query, activeFile: task.activeFile || null, screen: task.screen, hasError: !!task.errorText, status: 'queued' });
-  state.chat.post({ type: 'turnQueued', id: task.id, query, activeFile: task.activeFile, screen: task.screen, hasError: !!task.errorText, position: state.queue.length + (state.current ? 1 : 0) });
+  state.chat.post({ type: 'turnQueued', id: task.id, query, activeFile: task.activeFile, screen: task.screen, hasError: !!task.errorText, plan: task.plan ? planLabel(task.plan) : null, position: state.queue.length + (state.current ? 1 : 0) });
   pushStatus();
   setTimeout(processQueue, 0);
   return task.id;
@@ -217,7 +236,7 @@ async function processQueue() {
     if (pendingFiles.size) { clearTimeout(reindexTimer); flushReindex(); }
     makeAgent();
     const res = await state.agent.run(
-      { query: task.query, activeFile: task.activeFile, selection: task.selection, screen: task.screen, errorText: task.errorText },
+      { query: task.query, activeFile: task.activeFile, selection: task.selection, screen: task.screen, errorText: task.errorText, pinned: task.pinned || undefined, extraInstructions: task.extraInstructions || undefined },
       (e) => state.chat.post({ ...e, id: task.id }),
       state.current.abort.signal,
     );
@@ -230,11 +249,13 @@ async function processQueue() {
       failures: res.failures.length, ms: res.ms, modelMs: res.modelMs,
     });
     state.chat.post({ type: 'turnDone', id: task.id, prose: res.prose, files, failures: res.failures, ms: res.ms, modelMs: res.modelMs });
-    if (files.length && cfg().get('autoApply')) await applyProposal(task.id, cfg().get('runAfterApply'));
+    if (task.plan) setTimeout(() => planTaskDone(task, files.length > 0, res.failures.length ? res.failures[0].error : ''), 0);
+    else if (files.length && cfg().get('autoApply')) await applyProposal(task.id, cfg().get('runAfterApply'));
   } catch (e) {
     const cancelled = /Cancelled|aborted/i.test(e.message);
     state.history.update(task.id, { status: cancelled ? 'cancelled' : 'failed', error: e.message });
     state.chat.post({ type: 'turnError', id: task.id, text: cancelled ? 'Cancelled' : e.message, hint: cancelled ? '' : hintFor(e) });
+    if (task.plan) setTimeout(() => planTaskDone(task, false, e.message), 0);
   } finally {
     state.current = null;
     pushStatus();
@@ -343,6 +364,8 @@ async function applyProposal(id, thenRun) {
   revealChange(path.join(root, first.rel), first.before || '', first.after);
   pushStatus();
   postHistory();
+  const entryPlan = state.planTasks.get(id);
+  if (entryPlan) await planStepApplied(id, entryPlan);
   if (thenRun) await runApp();
 }
 
@@ -428,6 +451,180 @@ async function pickScreenQuick() {
   if (pick) { state.chat.post({ type: 'screenPicked', screen: pick.s }); vscode.commands.executeCommand('localpilot.chat.focus'); }
 }
 
+
+// ---------------------------------------------------------------- plan mode
+// "Build a favourites screen" -> the model writes an editable plan of small steps; each step is then
+// queued as a normal task (with the plan + earlier steps' files as context). Steps run one at a time:
+// a step waits for your Apply (or is applied automatically), optionally followed by a build check
+// that gets one automatic fix attempt. Plans live in .localpilot/plans/<id>.json.
+const { buildPlanMessages, parsePlan, stepInstructions } = require('./core/planner');
+
+function plansDir() { return path.join(rootFolder(), '.localpilot', 'plans'); }
+function savePlan(p) { fs.mkdirSync(plansDir(), { recursive: true }); p.updatedAt = Date.now(); fs.writeFileSync(path.join(plansDir(), p.id + '.json'), JSON.stringify(p, null, 1)); }
+function loadPlan(id) { try { return JSON.parse(fs.readFileSync(path.join(plansDir(), id.replace(/[^\w-]/g, '') + '.json'), 'utf8')); } catch { return null; } }
+function postPlan(p) { state.chat.post({ type: 'planState', plan: p, running: !!(state.planRun && state.planRun.planId === p.id) }); }
+function planLabel(ref) {
+  const p = loadPlan(ref.planId);
+  if (!p) return 'plan';
+  const live = p.steps.filter((s) => s.enabled !== false);
+  const n = live.findIndex((s) => s.id === ref.stepId) + 1;
+  return `Plan step ${n}/${live.length}${ref.fix ? ' · fix' : ''}`;
+}
+
+async function makePlan(text) {
+  if (!state.index) return;
+  const id = 'plan' + Date.now().toString(36);
+  state.chat.post({ type: 'planStart', id, request: text });
+  await vscode.workspace.saveAll(false);
+  if (pendingFiles.size) { clearTimeout(reindexTimer); flushReindex(); }
+  const llm = makeLlm();
+  const messages = buildPlanMessages(state.index, text, { screens: getScreens(), noThink: cfg().get('noThink'), skill: cfg().get('useSkill') === false ? null : currentSkill() });
+  const abort = new AbortController();
+  state.planning = abort; pushStatus();
+  try {
+    const t0 = Date.now();
+    const r = await llm.chat(messages, { onToken: (t) => state.chat.post({ type: 'planToken', id, text: t }), signal: abort.signal });
+    const plan = parsePlan(r.text, state.index);
+    if (!plan) throw new Error('The model did not return a plan I could read. Try again, or describe the feature in a bit more detail.');
+    Object.assign(plan, { id, request: text, createdAt: Date.now(), status: 'draft', ms: Date.now() - t0 });
+    plan.steps.forEach((s) => { s.status = 'todo'; });
+    savePlan(plan);
+    postPlan(plan);
+  } catch (e) {
+    state.chat.post({ type: 'planError', id, text: e.message, hint: hintFor(e) });
+  } finally { state.planning = null; pushStatus(); }
+}
+
+function filesFromAppliedSteps(plan) {
+  const out = [];
+  for (const s of plan.steps) {
+    if (s.status !== 'applied' || !s.taskIds) continue;
+    for (const tid of s.taskIds) { const snap = state.history.snapshot(tid); if (snap) for (const f of snap.files) if (!out.includes(f.rel)) out.push(f.rel); }
+  }
+  return out;
+}
+
+function startPlan(planId, opts) {
+  const plan = loadPlan(planId);
+  if (!plan) return;
+  if (state.planRun && state.planRun.planId !== planId) { vscode.window.showWarningMessage('Another plan is running. Pause it first.'); return; }
+  const checkCommand = cfg().get('checkCommand');
+  if (opts.check && !checkCommand) vscode.window.showInformationMessage('No "LocalPilot: Check Command" set — running without a build check. Example: npx tsc --noEmit, ./gradlew compileDebugKotlin, ./run.sh --check');
+  state.planRun = { planId, autoApply: opts.autoApply, check: opts.check && !!checkCommand, checkCommand };
+  plan.status = 'running'; plan.autoApply = opts.autoApply; plan.check = state.planRun.check; plan.error = '';
+  savePlan(plan);
+  postPlan(plan);
+  runNextStep();
+}
+
+function pausePlan(reason) {
+  const run = state.planRun;
+  if (!run) return;
+  const plan = loadPlan(run.planId);
+  state.planRun = null;
+  if (plan) { plan.status = 'paused'; plan.error = reason || ''; savePlan(plan); postPlan(plan); }
+  if (reason && reason !== 'Paused by you') vscode.window.showWarningMessage('LocalPilot plan paused: ' + reason);
+}
+
+function runNextStep() {
+  const run = state.planRun;
+  if (!run) return;
+  const plan = loadPlan(run.planId);
+  if (!plan) { state.planRun = null; return; }
+  const step = plan.steps.find((s) => s.enabled !== false && !['applied', 'skipped'].includes(s.status));
+  if (!step) {
+    plan.status = 'done'; savePlan(plan); state.planRun = null; postPlan(plan);
+    vscode.window.showInformationMessage(`LocalPilot: plan finished — ${plan.steps.filter((s) => s.status === 'applied').length} steps applied.`);
+    return;
+  }
+  queueStep(plan, step, null);
+}
+
+function queueStep(plan, step, errorText) {
+  const done = new Set(plan.steps.filter((s) => s.status === 'applied').map((s) => s.id));
+  const existing = step.files.map((f) => state.index.resolvePath(f.path)).filter(Boolean);
+  const pinned = [...new Set([...existing, ...filesFromAppliedSteps(plan)])].slice(0, 6);
+  const extra = stepInstructions(plan, step, done) + (errorText ? '\n\nThe build check failed after this step. Fix the errors shown in the run output.' : '');
+  const id = enqueue(errorText ? `Fix build errors after: ${step.title}` : step.title, {
+    useEditor: false, pinned, extraInstructions: extra, errorText: errorText || null,
+    plan: { planId: plan.id, stepId: step.id, fix: !!errorText },
+  });
+  if (!id) return;
+  state.planTasks.set(id, { planId: plan.id, stepId: step.id, fix: !!errorText });
+  step.status = 'running'; step.taskIds = [...(step.taskIds || []), id];
+  savePlan(plan); postPlan(plan);
+}
+
+function setStep(planId, stepId, patch) {
+  const plan = loadPlan(planId);
+  if (!plan) return null;
+  const step = plan.steps.find((s) => s.id === stepId);
+  if (step) Object.assign(step, patch);
+  savePlan(plan); postPlan(plan);
+  return { plan, step };
+}
+
+async function planTaskDone(task, hasChanges, error) {
+  const ref = state.planTasks.get(task.id);
+  if (!ref) return;
+  if (!hasChanges) {
+    setStep(ref.planId, ref.stepId, { status: 'failed', error: error || 'No change proposed' });
+    if (state.planRun && state.planRun.planId === ref.planId) pausePlan(`step "${task.query}" produced no usable change — edit it, then Retry or Skip`);
+    return;
+  }
+  setStep(ref.planId, ref.stepId, { status: 'review' });
+  if (state.planRun && state.planRun.planId === ref.planId && state.planRun.autoApply) await applyProposal(task.id, false);
+}
+
+function runCheck(cmd) {
+  return new Promise((resolve) => {
+    const { exec } = require('child_process');
+    state.chat.post({ type: 'runStart', command: '[check] ' + cmd });
+    exec(cmd, { cwd: path.join(rootFolder(), cfg().get('runCwd') || ''), timeout: 300000, maxBuffer: 8 * 1024 * 1024, shell: process.env.SHELL || (fs.existsSync('/bin/zsh') ? '/bin/zsh' : '/bin/sh') }, (err, stdout, stderr) => {
+      const out = (stdout || '') + (stderr || '');
+      state.chat.post({ type: 'runOutput', text: out.slice(-6000) });
+      state.chat.post({ type: 'runExit', code: err ? (err.code || 1) : 0, hasErrors: !!err });
+      resolve({ ok: !err, output: out });
+    });
+  });
+}
+
+async function planStepApplied(taskId, ref) {
+  const run = state.planRun;
+  const r = setStep(ref.planId, ref.stepId, { status: 'checking' });
+  if (!r) return;
+  if (!run || run.planId !== ref.planId) { setStep(ref.planId, ref.stepId, { status: 'applied' }); return; }
+  if (run.check) {
+    const c = await runCheck(run.checkCommand);
+    if (!c.ok) {
+      const fixes = (r.step.taskIds || []).filter((t) => state.planTasks.get(t) && state.planTasks.get(t).fix).length;
+      if (fixes >= 1) { setStep(ref.planId, ref.stepId, { status: 'failed', error: 'Build check still failing' }); pausePlan('build check still fails after one automatic fix — look at the run log'); return; }
+      setStep(ref.planId, ref.stepId, { status: 'fixing' });
+      queueStep(r.plan, r.step, c.output.slice(-3000));
+      return;
+    }
+  }
+  setStep(ref.planId, ref.stepId, { status: 'applied' });
+  runNextStep();
+}
+
+function planStepRejected(taskId) {
+  const ref = state.planTasks.get(taskId);
+  setStep(ref.planId, ref.stepId, { status: 'rejected' });
+  if (state.planRun && state.planRun.planId === ref.planId) pausePlan('you rejected a step — edit it and Retry, or Skip it');
+}
+
+function skipStep(planId, stepId) {
+  setStep(planId, stepId, { status: 'skipped' });
+  if (state.planRun && state.planRun.planId === planId) runNextStep();
+}
+
+function retryStep(planId, stepId) {
+  const r = setStep(planId, stepId, { status: 'todo', error: '' });
+  if (!r) return;
+  if (!state.planRun) startPlan(planId, { autoApply: !!r.plan.autoApply, check: !!r.plan.check });
+}
+
 // ---------------------------------------------------------------- run loop
 async function ensureRunCommand() { return cfg().get('runCommand') || setRunCommand(); }
 
@@ -486,12 +683,22 @@ async function onMessage(m) {
         enqueue(q, { useEditor: m.useEditor !== false, screen: m.screen || null });
       }
       return;
-    case 'cancel': if (state.current) state.current.abort.abort(); return;
+    case 'cancel': if (state.current) state.current.abort.abort(); if (state.planning) state.planning.abort(); return;
     case 'queueRemove': return removeQueued(m.id);
     case 'queuePause': state.paused = !state.paused; pushStatus(); if (!state.paused) processQueue(); return;
     case 'queueClear': for (const t of [...state.queue]) removeQueued(t.id); return;
     case 'apply': return applyProposal(m.id, !!m.run);
-    case 'reject': state.history.update(m.id, { status: 'rejected' }); state.chat.post({ type: 'rejected', id: m.id }); postHistory(); return;
+    case 'reject':
+      state.history.update(m.id, { status: 'rejected' }); state.chat.post({ type: 'rejected', id: m.id }); postHistory();
+      if (state.planTasks.has(m.id)) planStepRejected(m.id);
+      return;
+    case 'plan': return makePlan(m.text);
+    case 'planSave': { const p = loadPlan(m.plan.id); if (p) { p.goal = m.plan.goal; p.steps = m.plan.steps.map((st) => ({ ...(p.steps.find((x) => x.id === st.id) || {}), ...st })); savePlan(p); } return; } // no echo: keeps focus in the editor fields
+    case 'planRun': return startPlan(m.planId, { autoApply: !!m.autoApply, check: !!m.check });
+    case 'planPause': return pausePlan('Paused by you');
+    case 'planSkip': return skipStep(m.planId, m.stepId);
+    case 'planRetry': return retryStep(m.planId, m.stepId);
+    case 'planDiscard': { const p = loadPlan(m.planId); if (p) { p.status = 'discarded'; savePlan(p); postPlan(p); } if (state.planRun && state.planRun.planId === m.planId) state.planRun = null; return; }
     case 'diff': return showDiff(m.id, m.file);
     case 'revert': return revertEntry(m.id);
     case 'rerun': {
@@ -519,6 +726,7 @@ async function onMessage(m) {
     case 'showRunLog': state.runOut.show(true); return;
     case 'gitLog': return showGitLog();
     case 'settings': return vscode.commands.executeCommand('workbench.action.openSettings', 'localPilot');
+    case 'skill': return openSkill();
     case 'ready': pushStatus(); postHistory(); return;
   }
 }
@@ -556,7 +764,7 @@ function activate(context) {
     index: root ? new CodeIndex(root, { walk: { exclude: cfg().get('exclude') || [] } }) : null,
     history: root ? new History(root) : null,
     git: root ? new GitSafe(root) : { ok: false, reason: 'no folder' },
-    agent: null, current: null, queue: [], paused: false, indexing: false, embedding: null, screens: null,
+    agent: null, current: null, queue: [], paused: false, planTasks: new Map(), planRun: null, planning: null, indexing: false, embedding: null, screens: null,
     runner: new Runner(),
     log: vscode.window.createOutputChannel('LocalPilot'),
     runOut: vscode.window.createOutputChannel('LocalPilot Run'),
@@ -588,7 +796,9 @@ function activate(context) {
     vscode.commands.registerCommand('localpilot.testConnection', async () => { await vscode.commands.executeCommand('localpilot.chat.focus'); testConnection(); }),
     vscode.commands.registerCommand('localpilot.undoLast', undoLast),
     vscode.commands.registerCommand('localpilot.showSteps', showGitLog),
+    vscode.commands.registerCommand('localpilot.editSkill', openSkill),
     vscode.workspace.onDidChangeConfiguration((e) => { if (e.affectsConfiguration('localPilot')) pushStatus(); }),
+    vscode.workspace.onDidSaveTextDocument((d) => { if (path.basename(d.uri.fsPath) === SKILL_FILE) pushStatus(); }),
     { dispose: () => { state.runner.stop(); if (state.embedding) state.embedding.cancelled = true; } },
   );
 

@@ -28,10 +28,24 @@
     const text = input.value.trim();
     if (!text) return;
     input.value = '';
-    send({ type: 'ask', text, useEditor: $('useEditor').checked, batch: $('batch').checked, screen });
+    if (mode === 'plan') send({ type: 'plan', text });
+    else send({ type: 'ask', text, useEditor: $('useEditor').checked, batch: $('batch').checked, screen });
     showTab('chat');
   }
   $('btnSend').onclick = submit;
+  let mode = (vscode.getState() || {}).mode || 'edit';
+  function setMode(m) {
+    mode = m;
+    $('modeEdit').classList.toggle('on', m === 'edit'); $('modePlan').classList.toggle('on', m === 'plan');
+    document.body.classList.toggle('plan-mode', m === 'plan');
+    $('batch').parentElement.hidden = m === 'plan';
+    input.placeholder = m === 'plan' ? 'Describe the feature to build. LocalPilot plans the steps first, you edit the plan, then it builds it step by step.'
+      : ($('batch').checked ? 'One change per line — each is queued separately…' : 'Describe the change…  (Enter to send, Shift+Enter for a new line)');
+    $('btnSend').textContent = m === 'plan' ? 'Plan it' : (st.busy ? 'Queue' : 'Send');
+    vscode.setState({ ...(vscode.getState() || {}), mode: m });
+  }
+  $('modeEdit').onclick = () => setMode('edit');
+  $('modePlan').onclick = () => setMode('plan');
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); } });
   $('batch').onchange = () => { input.placeholder = $('batch').checked ? 'One change per line — each is queued separately…' : 'Describe the change…  (Enter to send, Shift+Enter for a new line)'; };
   $('btnCancel').onclick = () => { $('btnCancel').classList.add('busy'); send({ type: 'cancel' }); };
@@ -73,6 +87,7 @@
   $('screenClear').onclick = () => { screen = null; renderChip(); };
   $('screenFilter').oninput = renderScreens;
   renderChip();
+  setTimeout(() => setMode(mode), 0);
 
   // ---------- toolbar
   const pressed = (btn, ms = 1500) => { btn.classList.add('busy'); setTimeout(() => btn.classList.remove('busy'), ms); };
@@ -99,7 +114,7 @@
     $('empty').hidden = true;
     const wrap = el('div', 'msg turn queued');
     const u = el('div', 'user', m.query);
-    const tags = [m.screen && '📱 ' + m.screen.name, !m.screen && m.activeFile && 'with ' + m.activeFile, m.hasError && '+ last run errors'].filter(Boolean).join(' · ');
+    const tags = [m.plan && '🗺 ' + m.plan, m.screen && '📱 ' + m.screen.name, !m.plan && !m.screen && m.activeFile && 'with ' + m.activeFile, m.hasError && '+ last run errors'].filter(Boolean).join(' · ');
     if (tags) u.appendChild(el('span', 'tag', tags));
     const box = el('div', 'bot');
     const phase = el('div', 'phase');
@@ -124,7 +139,7 @@
   function renderContext(t, m) {
     t.ctx.hidden = false;
     t.ctx.innerHTML = '';
-    t.ctx.appendChild(el('summary', null, `Sent ${m.reasons.length} file(s) · ~${m.usedTokens} of ${m.budgetTokens} tokens`));
+    t.ctx.appendChild(el('summary', null, `Sent ${m.reasons.length} file(s) · ~${m.usedTokens} of ${m.budgetTokens} tokens${m.skillTokens ? ` + rules ~${m.skillTokens}` : ''}`));
     for (const r of m.reasons) {
       const row = el('div');
       const a = el('a', null, r.file);
@@ -183,6 +198,114 @@
     t.box.appendChild(el('div', 'muted', `Done in ${fmt(m.ms)}`));
   }
 
+
+  // ---------- plan mode
+  const plans = new Map(); // id -> { wrap, box, phase, ptxt, stream, card, plan }
+  const STEP = { todo: '○ to do', running: '⚙ working', review: '● review below', checking: '⏳ checking', fixing: '🔧 fixing', applied: '✔ applied', skipped: '⤼ skipped', failed: '⚠ failed', rejected: '✕ rejected' };
+  function planTurn(id, request) {
+    $('empty').hidden = true;
+    const wrap = el('div', 'msg turn');
+    const u = el('div', 'user', request); u.appendChild(el('span', 'tag', '🗺 Plan request'));
+    const box = el('div', 'bot');
+    const phase = el('div', 'phase'); phase.append(el('span', 'dot'), el('span', null, 'Planning: reading the project overview…'));
+    const sw = el('details', 'ctx'); sw.open = true; sw.hidden = true; sw.appendChild(el('summary', null, 'Model output'));
+    const stream = el('pre', 'stream'); sw.appendChild(stream);
+    box.append(phase, sw); wrap.append(u, box);
+    $('messages').appendChild(wrap);
+    const t = { wrap, box, phase, ptxt: phase.lastChild, sw, stream, chars: 0 };
+    plans.set(id, t); startTimer(); scroll();
+    return t;
+  }
+  const filesToText = (files) => files.map((f) => f.path + (f.action === 'create' ? ' (new)' : '')).join(', ');
+  const textToFiles = (txt) => txt.split(',').map((x) => x.trim()).filter(Boolean).map((x) => {
+    const isNew = /\((new|create)\)\s*$/i.test(x);
+    return { path: x.replace(/\s*\((new|create|modify|edit)\)\s*$/i, '').trim(), action: isNew ? 'create' : 'modify' };
+  });
+  function renderPlan(p, running) {
+    let t = plans.get(p.id) || planTurn(p.id, p.request || '');
+    t.plan = p;
+    if (t.phase) { t.phase.remove(); t.phase = null; stopTimer(); }
+    t.sw.open = false; t.sw.querySelector('summary').textContent = 'Model output (planning)';
+    const editable = !running && !['done', 'discarded'].includes(p.status);
+    const card = el('div', 'plancard');
+    let saveTimer = null;
+    const save = () => { clearTimeout(saveTimer); saveTimer = setTimeout(() => send({ type: 'planSave', plan: { id: p.id, goal: p.goal, steps: p.steps } }), 300); };
+    const goal = el('input', 'goal'); goal.type = 'text'; goal.value = p.goal || ''; goal.placeholder = 'Goal'; goal.disabled = !editable;
+    goal.oninput = () => { p.goal = goal.value; save(); };
+    card.append(el('div', 'muted small', `Plan · ${p.steps.filter((s) => s.enabled !== false).length} steps${p.ms ? ' · planned in ' + fmt(p.ms) : ''} · edit anything before running`), goal);
+    if (p.notes) card.appendChild(el('div', 'notes', '⚠ ' + p.notes));
+    const list = el('div');
+    const draw = () => {
+      list.innerHTML = '';
+      let n = 0;
+      p.steps.forEach((s, i) => {
+        const on = s.enabled !== false; if (on) n++;
+        const canEdit = editable && ['todo', 'failed', 'rejected', undefined].includes(s.status);
+        const row = el('div', 'pstep' + (on ? '' : ' off'));
+        const r1 = el('div', 'row1');
+        const cb = el('input'); cb.type = 'checkbox'; cb.checked = on; cb.disabled = !canEdit; cb.title = 'Include this step';
+        cb.onchange = () => { s.enabled = cb.checked; save(); draw(); };
+        const title = el('input', 'title'); title.type = 'text'; title.value = s.title; title.disabled = !canEdit;
+        title.oninput = () => { s.title = title.value; save(); };
+        r1.append(cb, el('span', 'num', on ? n + '.' : '–'), title, el('span', 'st ' + (s.status || 'todo'), STEP[s.status || 'todo'] || s.status));
+        if (canEdit) {
+          const up = el('button', 'link mini', '↑'); up.title = 'Move up'; up.disabled = i === 0;
+          up.onclick = () => { [p.steps[i - 1], p.steps[i]] = [p.steps[i], p.steps[i - 1]]; save(); draw(); };
+          const dn = el('button', 'link mini', '↓'); dn.title = 'Move down'; dn.disabled = i === p.steps.length - 1;
+          dn.onclick = () => { [p.steps[i + 1], p.steps[i]] = [p.steps[i], p.steps[i + 1]]; save(); draw(); };
+          const rm = el('button', 'link mini', '✕'); rm.title = 'Delete step';
+          rm.onclick = () => { p.steps.splice(i, 1); save(); draw(); };
+          r1.append(up, dn, rm);
+        }
+        row.appendChild(r1);
+        const det = el('textarea'); det.value = s.details || ''; det.disabled = !canEdit; det.rows = canEdit ? 2 : 1; det.placeholder = 'What exactly to do';
+        det.oninput = () => { s.details = det.value; save(); };
+        row.appendChild(det);
+        const fr = el('div', 'files'); fr.appendChild(el('span', 'muted', 'files'));
+        const fi = el('input'); fi.type = 'text'; fi.value = filesToText(s.files || []); fi.disabled = !canEdit; fi.placeholder = 'src/x.jsx (new), src/App.jsx';
+        fi.onchange = () => { s.files = textToFiles(fi.value); save(); };
+        fr.appendChild(fi);
+        row.appendChild(fr);
+        if (s.error && ['failed', 'rejected'].includes(s.status)) row.appendChild(el('div', 'serr', s.error));
+        if (['failed', 'rejected'].includes(s.status) && !running) {
+          const b = el('div', 'btns');
+          const retry = el('button', null, 'Retry step'); retry.onclick = () => { retry.classList.add('busy'); send({ type: 'planRetry', planId: p.id, stepId: s.id }); };
+          const skip = el('button', null, 'Skip'); skip.onclick = () => { skip.classList.add('busy'); send({ type: 'planSkip', planId: p.id, stepId: s.id }); };
+          b.append(retry, skip); row.appendChild(b);
+        }
+        list.appendChild(row);
+      });
+      if (editable) {
+        const add = el('button', 'link', '+ Add step');
+        add.onclick = () => { p.steps.push({ id: 's' + Date.now().toString(36), title: '', details: '', files: [], enabled: true, status: 'todo' }); save(); draw(); list.querySelector('.pstep:last-child .title').focus(); };
+        list.appendChild(add);
+      }
+    };
+    draw();
+    card.appendChild(list);
+    const opts = el('div', 'opts');
+    const mk = (label, key, tip) => { const l = el('label', 'chk'); const c = el('input'); c.type = 'checkbox'; c.checked = !!p[key]; c.disabled = running || p.status === 'done'; c.onchange = () => { p[key] = c.checked; }; l.title = tip; l.append(c, document.createTextNode(' ' + label)); opts.appendChild(l); return c; };
+    const auto = mk('Apply each step automatically (you can still revert)', 'autoApply', 'Off: every step waits for your Apply / Reject');
+    const chk = mk('Build check after each step, one auto-fix if it fails', 'check', 'Uses the "LocalPilot: Check Command" setting');
+    card.appendChild(opts);
+    const btns = el('div', 'btns');
+    if (running) {
+      const pause = el('button', null, '⏸ Pause after this step'); pause.onclick = () => { pause.classList.add('busy'); send({ type: 'planPause' }); };
+      btns.appendChild(pause);
+    } else if (!['done', 'discarded'].includes(p.status)) {
+      const go = el('button', 'primary', p.status === 'paused' ? '▶ Resume plan' : '▶ Build it');
+      go.onclick = () => { go.classList.add('busy'); go.disabled = true; clearTimeout(saveTimer); send({ type: 'planSave', plan: { id: p.id, goal: p.goal, steps: p.steps } }); setTimeout(() => send({ type: 'planRun', planId: p.id, autoApply: auto.checked, check: chk.checked }), 50); };
+      const regen = el('button', null, 'Re-plan'); regen.onclick = () => { regen.classList.add('busy'); send({ type: 'plan', text: p.request }); };
+      const disc = el('button', 'link', 'Discard'); disc.onclick = () => send({ type: 'planDiscard', planId: p.id });
+      btns.append(go, regen, disc);
+    }
+    card.appendChild(btns);
+    const done = p.steps.filter((s) => s.status === 'applied').length, total = p.steps.filter((s) => s.enabled !== false).length;
+    const ps = { draft: 'Draft — review the steps, then Build it', running: `Building… ${done}/${total} steps applied`, paused: `Paused · ${done}/${total} applied${p.error ? ' · ' + p.error : ''}`, done: `✔ Done · ${done}/${total} steps applied — see History to revert any step`, discarded: 'Discarded' };
+    card.appendChild(el('div', 'pstatus ' + (p.status === 'paused' ? 'warn' : 'muted'), ps[p.status] || p.status));
+    if (t.card) t.card.replaceWith(card); else t.box.appendChild(card);
+    t.card = card;
+  }
   // ---------- history tab
   const STATUS = { queued: '⏳ queued', running: '⚙ running', ready: '● ready to review', applied: '✔ applied', rejected: '✕ rejected', reverted: '↶ reverted', 'partly reverted': '↶ partly reverted', failed: '⚠ failed', nochange: '– no change', cancelled: '– cancelled' };
   function renderHistory() {
@@ -237,7 +360,8 @@
         st = m;
         const idx = m.indexing ? 'indexing…' : `${m.files} files indexed`;
         const emb = m.embedProgress ? ` · embedding ${m.embedProgress}` : m.embedded ? ` · ${m.embedded} embedded` : '';
-        $('statusline').textContent = `${idx}${emb} · ${m.model} @ ${m.baseUrl}`;
+        const sk = !m.skill ? '' : m.skill.off ? ' · rules off' : ` · 📘 rules ${m.skill.builtin ? '(built-in)' : ''} ~${m.skill.tokens} tok${m.skill.truncated ? ' ⚠ too long' : ''}`;
+        $('statusline').textContent = `${idx}${emb}${sk} · ${m.model} @ ${m.baseUrl}`;
         $('statusline').title = $('statusline').textContent + (m.runCommand ? '\nRun: ' + m.runCommand : '\nNo run command yet');
         $('gitTag').textContent = m.git ? '⎇ ' + m.git : '';
         $('gitTag').title = m.git ? 'Every applied change is committed to ' + m.git + ' (your branch is untouched)' : 'Git safety net off: ' + m.gitReason;
@@ -245,9 +369,10 @@
         $('btnRun').title = m.runCommand ? 'Run: ' + m.runCommand : 'Set a run command';
         $('btnStop').disabled = !m.running;
         $('btnUndo').disabled = !m.canUndo;
-        $('btnSend').textContent = m.busy ? 'Queue' : 'Send';
-        $('btnCancel').hidden = !m.busy;
-        if (!m.busy) { $('btnCancel').classList.remove('busy'); stopTimer(); }
+        $('btnSend').textContent = mode === 'plan' ? 'Plan it' : (m.busy ? 'Queue' : 'Send');
+        $('btnCancel').title = m.planning ? 'Stop planning' : 'Stop the request that is running now';
+        $('btnCancel').hidden = !m.busy && !m.planning;
+        if (!m.busy && !m.planning) { $('btnCancel').classList.remove('busy'); stopTimer(); }
         const waiting = m.queued;
         $('queuebar').hidden = !waiting && !m.paused;
         $('queueText').textContent = m.paused ? `⏸ Queue paused · ${waiting} waiting` : `${waiting} waiting after the current request`;
@@ -255,6 +380,10 @@
         break;
       }
       case 'turnQueued': newTurn(m); break;
+      case 'planStart': planTurn(m.id, m.request); break;
+      case 'planToken': { const pt = plans.get(m.id); if (pt) { pt.sw.hidden = false; pt.stream.textContent += m.text; pt.chars += m.text.length; if (pt.phase) pt.ptxt.textContent = `Planning… ${pt.chars} chars`; pt.stream.scrollTop = pt.stream.scrollHeight; } break; }
+      case 'planError': { const pt = plans.get(m.id); if (pt) { if (pt.phase) pt.phase.remove(); pt.phase = null; pt.box.appendChild(el('div', 'err', '✖ ' + m.text + (m.hint ? '\n' + m.hint : ''))); } stopTimer(); break; }
+      case 'planState': renderPlan(m.plan, m.running); scroll(); break;
       case 'queuePos': if (t && t.wrap.classList.contains('queued')) t.ptxt.textContent = `Queued · #${m.position}`; break;
       case 'turnRunning':
         if (t) {

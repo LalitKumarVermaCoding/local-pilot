@@ -7,12 +7,18 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 
-const LP = '' + require('path').resolve(__dirname, '../localpilot') + '';
+const LP = require('path').resolve(__dirname, '../localpilot');
 const REPO = path.join(__dirname, 'work', 'lion-city-mart');
 const { unifiedDiff } = require(LP + '/core/edits');
 
 // ------------------------------------------------------------ mock Qwen (OpenAI-compatible, streaming)
 const RESPONSES = [
+  { when: /favourites/i, text: JSON.stringify({ goal: 'Let customers save favourite dishes and see them on their own page', steps: [
+    { title: 'Create FavouritesContext', details: 'Keep favourite product ids in state with toggle(id) and isFavourite(id). Export FavouritesProvider and useFavourites, same pattern as CartContext.', files: [{ path: 'src/context/FavouritesContext.jsx', action: 'create' }] },
+    { title: 'Heart button on ProductCard', details: 'Add a ♡/♥ button in the card corner that calls toggle(product.id). aria-label "Add to favourites". Pressed state while toggling.', files: [{ path: 'src/components/ProductCard.jsx', action: 'modify' }, { path: 'src/styles.css', action: 'modify' }] },
+    { title: 'FavouritesScreen', details: 'Grid of favourite dishes using ProductCard. Empty state with a link to the menu.', files: [{ path: 'src/screens/FavouritesScreen.jsx', action: 'create' }] },
+    { title: 'Wire route and header link', details: 'Wrap the app in FavouritesProvider, add route /favourites, add a ♥ link with the count in Header.', files: [{ path: 'src/App.jsx', action: 'modify' }, { path: 'src/components/Header.jsx', action: 'modify' }] },
+  ], notes: '' }, null, 1) },
   { when: /login button blue/i, text: "Changing the login button background to blue.\n\nsrc/screens/LoginScreen.jsx\n<<<<<<< SEARCH\n    backgroundColor: '#333333',\n=======\n    backgroundColor: '#1e66f5',\n>>>>>>> REPLACE" },
   { when: /hero title bigger/i, text: "Making the hero title larger.\n\nsrc/styles.css\n<<<<<<< SEARCH\n.hero h1 { font-size: 34px; }\n=======\n.hero h1 { font-size: 48px; letter-spacing: -0.5px; }\n>>>>>>> REPLACE" },
   { when: /primary .*green/i, text: "Switching the primary colour to green.\n\nsrc/theme.js\n<<<<<<< SEARCH\n  primary: '#e4002b',\n  primaryDark: '#b80023',\n=======\n  primary: '#0a7d32',\n  primaryDark: '#075c25',\n>>>>>>> REPLACE" },
@@ -109,6 +115,7 @@ const vscode = {
     createFileSystemWatcher: () => ({ onDidChange() {}, onDidCreate() {}, onDidDelete() {}, dispose() {} }),
     registerTextDocumentContentProvider: (s, p) => { vscode._provider = p; return { dispose() {} }; },
     onDidChangeConfiguration: () => ({ dispose() {} }),
+    onDidSaveTextDocument: () => ({ dispose() {} }),
   },
   window: {
     activeTextEditor: null,

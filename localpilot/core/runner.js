@@ -30,7 +30,7 @@ class Runner extends EventEmitter {
   async start(command, cwd, env = {}) {
     await this.stop();
     this.lines = []; this._partial = ''; this.exitCode = null; this.command = command;
-    const shell = process.platform === 'win32' ? undefined : (process.env.SHELL || '/bin/zsh');
+    const shell = process.platform === 'win32' ? undefined : (process.env.SHELL || (require('fs').existsSync('/bin/zsh') ? '/bin/zsh' : '/bin/sh'));
     const args = process.platform === 'win32' ? ['/c', command] : ['-lc', command];
     const p = spawn(shell || 'cmd.exe', args, { cwd, env: { ...process.env, FORCE_COLOR: '0', ...env }, detached: process.platform !== 'win32' });
     this.proc = p;

@@ -1,4 +1,4 @@
-# LocalPilot (prototype, v0.2)
+# LocalPilot (prototype, v0.3)
 
 LocalPilot is a chat-to-code assistant for VS Code that works only with **your company's local model** (Qwen or similar). It sends nothing to outside services and needs **no npm install, no build step and no dependencies**. It is plain JavaScript that runs on the Node that ships inside VS Code.
 
@@ -83,6 +83,27 @@ The command is saved in the workspace settings (`localPilot.runCommand`). Output
 5. **Apply & Run**. If the build fails, press **Fix error**. The error lines and the files they point to go back to the model.
 6. **↶** reverts the last applied change (the History tab can revert any step). **＋** starts a new chat. Follow-ups like *"make it a bit darker"* work within a chat.
 
+### Plan mode (🗺 Plan)
+For anything bigger than one edit, such as *"add a favourites feature with a page and a header link"*, switch the toggle under the chat to **🗺 Plan**:
+1. **Plan.** Qwen gets a compact overview of the repo: the folder tree, the screens and routes, the files and classes most related to your request, `package.json`, one real file as a style example, and your coding rules. It returns 2–8 small steps, each listing the files to **create** or **modify**. Steps that create a file are moved before steps that use it.
+2. **You edit the plan.** Change titles, details and file lists, reorder, untick or delete steps, add your own, or press **Re-plan**. Nothing touches your code yet.
+3. **Build it.** Each step becomes a queued task. Its prompt contains the whole plan (with done steps marked), *"do ONLY this step"*, the step's files, and the files earlier steps created or changed.
+   - By default, each step **waits for your Apply / Reject** before the next one starts.
+   - **Apply each step automatically:** hands-off. Every step is still in History and on the git safety-net branch, so you can revert any of them.
+   - **Build check after each step:** runs `localPilot.checkCommand` (e.g. `npx tsc --noEmit`, `./gradlew compileDebugKotlin`, `./run.sh --check`). If it fails, the errors go back to Qwen for **one automatic fix**. If it still fails, the plan pauses.
+4. A rejected or failed step pauses the plan. Edit the step, then **Retry step** or **Skip**, and the plan carries on. **⏸ Pause** stops after the current step.
+
+Plans are saved in `.localpilot/plans/` and survive restarts.
+
+### Coding rules: `localpilot-skill.md`
+Put your **coding style, architecture and guardrails** in `localpilot-skill.md` at the repo root and commit it, so the team shares it. It's attached to **every** request, edits and plans, as part of the system prompt.
+- **⋯ → Edit coding rules** creates the file with best-practice defaults (architecture, style, guardrails, plus React, Android/Kotlin and iOS/Swift sections) and opens it. Edits apply to the next request; no reload needed.
+- If a repo has no such file, the same built-in best practices are used, so there are always guardrails.
+- `<!-- comments -->` are stripped before sending, so notes for humans cost nothing.
+- Optional personal rules: `localPilot.globalSkillFile` (e.g. `~/localpilot-skill.md`) is sent before the repo's file.
+- The status line shows **📘 rules ~N tok**. Keep the file short (≈60 lines): every token is sent on every request to a slow model. Anything over ~2,300 tokens is cut and flagged ⚠.
+- Turn rules off with `localPilot.useSkill: false`.
+
 ### Task queue
 You can keep sending while the model works. **Send** turns into **Queue**, and each request waits its turn and runs on its own. Tick **one task per line** to queue a list in one go (bullets and `1.` numbering are removed). Each finished task waits in the chat for **Apply / Apply & Run / Reject**. Nothing is applied without you, unless `autoApply` is on.
 - Queued cards have **remove**. The bar at the top has **Pause / Resume** and **Clear queue**. **Cancel current** stops only the request that is running.
@@ -154,6 +175,9 @@ core/detect.js       suggests run commands (npm, Gradle, Xcode, Flutter)
 core/screens.js      screen picker: finds screens/routes, auto-detects "the menu page"
 core/history.js      request history + before/after snapshots + revert-any-step
 core/gitsafe.js      git safety net on localpilot/<branch> (plumbing, never touches your branch)
+core/planner.js      Plan mode: repo overview prompt, tolerant plan parser, per-step instructions
+core/skill.js        coding rules (localpilot-skill.md) attached to every request
+templates/           best-practice localpilot-skill.md template
 media/               chat panel UI
 cli.js               terminal version
 test/                mock Qwen server, sample Android/iOS/React repo, tests
