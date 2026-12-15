@@ -16,6 +16,8 @@ const { History } = require('./core/history');
 const { GitSafe } = require('./core/gitsafe');
 const { findScreens } = require('./core/screens');
 const { loadSkill, ensureSkillFile, FILE_NAME: SKILL_FILE } = require('./core/skill');
+const { LessonStore, detectHabits, reflectionMessages, parseReflection } = require('./core/learning');
+const { lessonsBlock } = require('./core/learning');
 
 /** Project rules sent with every request (re-read each time, so edits apply immediately). */
 function currentSkill() {
@@ -60,7 +62,8 @@ function makeAgent() {
   const prevHistory = state.agent ? state.agent.history : [];
   state.agent = new Agent({
     index: state.index, llm: makeLlm(),
-    settings: { budgetTokens: c.get('contextTokens'), noThink: c.get('noThink'), useEmbeddings: !!c.get('embeddingModel'), screens: () => getScreens(), skill: c.get('useSkill') === false ? null : currentSkill },
+    settings: { budgetTokens: c.get('contextTokens'), noThink: c.get('noThink'), useEmbeddings: !!c.get('embeddingModel'), screens: () => getScreens(), skill: c.get('useSkill') === false ? null : currentSkill,
+      lessons: learningOn() ? (q, files) => state.lessons.relevant(modelName(), q, files, c.get('lessonTokens') || 500) : null },
   });
   state.agent.history = prevHistory;
 }
@@ -241,6 +244,7 @@ async function processQueue() {
       state.current.abort.signal,
     );
     const changed = res.files.filter((f) => f.proposed !== f.original);
+    learnFromRun(task, res, changed.length);
     state.history.saveSnapshot(task.id, changed.map((f) => ({ rel: f.rel, before: f.isNew ? null : f.original, after: f.proposed })), { answer: res.answer });
     const files = changed.map((f) => ({ rel: f.rel, isNew: f.isNew, ...diffStats(f.rel, f.original, f.proposed) }));
     state.history.update(task.id, {
@@ -253,6 +257,7 @@ async function processQueue() {
     else if (files.length && cfg().get('autoApply')) await applyProposal(task.id, cfg().get('runAfterApply'));
   } catch (e) {
     const cancelled = /Cancelled|aborted/i.test(e.message);
+    if (/timed out/i.test(e.message)) state.lessons && state.lessons.stat(modelName(), 'timeouts');
     state.history.update(task.id, { status: cancelled ? 'cancelled' : 'failed', error: e.message });
     state.chat.post({ type: 'turnError', id: task.id, text: cancelled ? 'Cancelled' : e.message, hint: cancelled ? '' : hintFor(e) });
     if (task.plan) setTimeout(() => planTaskDone(task, false, e.message), 0);
@@ -262,6 +267,7 @@ async function processQueue() {
     postHistory();
     if (!state.queue.length && state.queueStartedAt) notifyQueueDone();
     setTimeout(processQueue, 0);
+    setTimeout(runReflections, 50);
   }
 }
 
@@ -302,6 +308,10 @@ async function readCurrent(abs) {
 
 /** Write [{rel, text|null}] as one undoable workspace edit and save. */
 async function writeFiles(changes) {
+  state.selfWrites = (state.selfWrites || 0) + 1;
+  try { return await writeFilesInner(changes); } finally { setTimeout(() => { state.selfWrites--; }, 800); }
+}
+async function writeFilesInner(changes) {
   const root = rootFolder();
   const edit = new vscode.WorkspaceEdit();
   for (const c of changes) {
@@ -364,6 +374,7 @@ async function applyProposal(id, thenRun) {
   revealChange(path.join(root, first.rel), first.before || '', first.after);
   pushStatus();
   postHistory();
+  onAppliedLearn(id, entry, actual);
   const entryPlan = state.planTasks.get(id);
   if (entryPlan) await planStepApplied(id, entryPlan);
   if (thenRun) await runApp();
@@ -405,6 +416,8 @@ async function revertEntry(id) {
   await writeFiles(clean.map((c) => ({ rel: c.rel, text: c.text })));
   const git = state.git.ok ? state.git.recordStep('Revert: ' + entry.query, befores) : null;
   state.history.update(id, { status: conflicts.length ? 'partly reverted' : 'reverted', revertedAt: Date.now(), revertCommit: git && git.commit });
+  if (state.lessons) state.lessons.stat(modelName(), 'reverted');
+  askWhy(id, 'reverted');
   state.chat.post({ type: 'reverted', id, files: clean.map((c) => c.rel) });
   pushStatus();
   postHistory();
@@ -452,6 +465,123 @@ async function pickScreenQuick() {
 }
 
 
+
+// ---------------------------------------------------------------- self-learning
+// Signals -> lessons. See core/learning.js for what is stored where.
+function modelName() { return cfg().get('model') || 'default'; }
+function learningOn() { return !!state.lessons && cfg().get('learning') !== false; }
+
+function learnFromRun(task, res, changedCount) {
+  if (!state.lessons) return;
+  const model = modelName(), L = state.lessons;
+  const sig = res.signals || {};
+  L.stat(model, 'requests');
+  if (res.modelMs) { L.stat(model, 'modelMs', res.modelMs); L.stat(model, 'modelMsCount'); }
+  if (sig.needRounds) L.stat(model, 'needRounds');
+  if (sig.repaired) L.stat(model, 'repairs');
+  if (!changedCount) L.stat(model, 'noChange');
+  if (changedCount && !res.failures.length && !sig.repaired && !sig.needRounds) L.stat(model, 'cleanFirstTry');
+  state.taskInfo.set(task.id, { query: task.query, errorText: task.errorText || null });
+  if (!learningOn()) return;
+  for (const key of detectHabits(res)) {
+    const r = L.habit(model, key, (res.answer || '').slice(0, 400));
+    if (r && r.isNew) announceLesson(r.lesson, task.id);
+  }
+}
+
+function announceLesson(lesson, id) {
+  state.chat.post({ type: 'lessonLearned', id, lesson });
+  postLessons();
+}
+
+function diffOf(rel, a, b) { return unifiedDiff(rel, a || '', b || '').split('\n').slice(2).join('\n'); }
+
+function onAppliedLearn(id, entry, actual) {
+  if (!state.lessons) return;
+  state.lessons.stat(modelName(), 'applied');
+  const info = state.taskInfo.get(id) || {};
+  // watch these files: if you correct them yourself soon after, that's a lesson
+  for (const a of actual) state.watch.set(a.rel, { taskId: id, query: entry.query, before: a.before, after: a.after, time: Date.now() });
+  // an error that got fixed: learn what caused it
+  if (info.errorText && learningOn()) {
+    state.lessons.stat(modelName(), 'fixed');
+    const prev = [...state.history.entries].reverse().find((e) => e.id !== id && e.status === 'applied' && e.appliedAt <= (entry.appliedAt || Date.now()));
+    const prevSnap = prev && state.history.snapshot(prev.id);
+    state.reflectQueue.push({
+      type: 'fixed-error', request: prev ? prev.query : entry.query, error: info.errorText,
+      modelDiff: prevSnap ? prevSnap.files.map((f) => diffOf(f.rel, f.before, f.after)).join('\n') : '',
+      fixDiff: actual.map((a) => diffOf(a.rel, a.before, a.after)).join('\n'), id,
+    });
+    setTimeout(runReflections, 50);
+  }
+}
+
+const WHY = ['Wrong file or wrong place', 'Changed too much', "Doesn't match our code style", 'Would break something', 'Misunderstood the request'];
+async function askWhy(id, type) {
+  if (!learningOn() || cfg().get('askWhy') === false) return;
+  const items = [...WHY.map((label) => ({ label })), { label: '$(edit) Other — type a reason…', other: true }, { label: "$(close) Skip — don't learn from this", skip: true }];
+  const pick = await vscode.window.showQuickPick(items, { placeHolder: `Why was this ${type}? LocalPilot learns from it so it won't happen again.` });
+  if (!pick || pick.skip) return;
+  let reason = pick.label;
+  if (pick.other) { reason = await vscode.window.showInputBox({ prompt: 'What was wrong? (one line — becomes a lesson)' }); if (!reason) return; }
+  const entry = state.history.get(id) || {};
+  const snap = state.history.snapshot(id);
+  state.reflectQueue.push({ type, request: entry.query || '', reason, modelDiff: snap ? snap.files.map((f) => diffOf(f.rel, f.before, f.after)).join('\n') : '', id });
+  setTimeout(runReflections, 50);
+}
+
+function onSavedLearn(doc) {
+  if (!state || !state.watch || state.selfWrites > 0 || !learningOn()) return;
+  const root = rootFolder();
+  const rel = path.relative(root, doc.uri.fsPath).split(path.sep).join('/');
+  const w = state.watch.get(rel);
+  if (!w) return;
+  const now = doc.getText();
+  if (Date.now() - w.time > 20 * 60 * 1000) { state.watch.delete(rel); return; }
+  if (now === w.after) return;
+  const userDiff = diffOf(rel, w.after, now);
+  const changedLines = userDiff.split('\n').filter((l) => /^[+-]/.test(l)).length;
+  state.watch.delete(rel);
+  if (!changedLines || changedLines > 40) return; // a rewrite, not a correction
+  state.reflectQueue.push({ type: 'corrected', request: w.query, modelDiff: diffOf(rel, w.before, w.after), userDiff, id: w.taskId });
+  setTimeout(runReflections, 50);
+}
+
+/** One background model call per incident, only while nothing else is waiting for the model. */
+async function runReflections() {
+  if (state.reflecting || state.current || state.queue.length || state.planning || !state.reflectQueue.length) return;
+  const inc = state.reflectQueue.shift();
+  state.reflecting = true;
+  try {
+    const r = await makeLlm().chat(reflectionMessages(inc, cfg().get('noThink')), {});
+    const rule = parseReflection(r.text);
+    if (rule) {
+      const res = state.lessons.add({ text: rule, scope: 'project', model: modelName(), kind: 'code', source: inc.type, example: [inc.reason, inc.error && inc.error.slice(-300)].filter(Boolean).join(' | ') });
+      if (res) announceLesson(res.lesson, inc.id);
+    } else state.log.appendLine('[learning] nothing specific to learn from ' + inc.type);
+  } catch (e) { state.log.appendLine('[learning] reflection failed: ' + e.message); }
+  finally { state.reflecting = false; setTimeout(runReflections, 50); setTimeout(processQueue, 0); }
+}
+
+function postLessons() {
+  if (!state.lessons) return;
+  const model = modelName();
+  state.chat.post({ type: 'lessons', items: state.lessons.list(model).sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0)), card: state.lessons.scorecard(model), on: learningOn() });
+}
+
+async function promoteLesson(id) {
+  const l = state.lessons.list(modelName()).find((x) => x.id === id);
+  if (!l) return;
+  const p = ensureSkillFile(rootFolder());
+  let txt = fs.readFileSync(p, 'utf8');
+  if (!/^## Learned rules/m.test(txt)) txt = txt.replace(/\s*$/, '\n\n## Learned rules\n');
+  txt = txt.replace(/\s*$/, `\n- ${l.text}\n`);
+  fs.writeFileSync(p, txt);
+  state.lessons.update(id, { active: false, promoted: true }, modelName()); // now in the rules file, don't send twice
+  postLessons(); pushStatus();
+  vscode.window.showInformationMessage(`Moved to ${SKILL_FILE} (Learned rules). Commit it to share with your team.`);
+}
+
 // ---------------------------------------------------------------- plan mode
 // "Build a favourites screen" -> the model writes an editable plan of small steps; each step is then
 // queued as a normal task (with the plan + earlier steps' files as context). Steps run one at a time:
@@ -479,6 +609,7 @@ async function makePlan(text) {
   if (pendingFiles.size) { clearTimeout(reindexTimer); flushReindex(); }
   const llm = makeLlm();
   const messages = buildPlanMessages(state.index, text, { screens: getScreens(), noThink: cfg().get('noThink'), skill: cfg().get('useSkill') === false ? null : currentSkill() });
+  if (learningOn()) messages[0].content += lessonsBlock(state.lessons.relevant(modelName(), text, [], cfg().get('lessonTokens') || 500));
   const abort = new AbortController();
   state.planning = abort; pushStatus();
   try {
@@ -690,6 +821,8 @@ async function onMessage(m) {
     case 'apply': return applyProposal(m.id, !!m.run);
     case 'reject':
       state.history.update(m.id, { status: 'rejected' }); state.chat.post({ type: 'rejected', id: m.id }); postHistory();
+      if (state.lessons) state.lessons.stat(modelName(), 'rejected');
+      askWhy(m.id, 'rejected');
       if (state.planTasks.has(m.id)) planStepRejected(m.id);
       return;
     case 'plan': return makePlan(m.text);
@@ -727,7 +860,12 @@ async function onMessage(m) {
     case 'gitLog': return showGitLog();
     case 'settings': return vscode.commands.executeCommand('workbench.action.openSettings', 'localPilot');
     case 'skill': return openSkill();
-    case 'ready': pushStatus(); postHistory(); return;
+    case 'getLessons': return postLessons();
+    case 'lessonUpdate': state.lessons.update(m.id, m.patch, modelName()); return postLessons();
+    case 'lessonDelete': state.lessons.remove(m.id, modelName()); return postLessons();
+    case 'lessonAdd': { const r = state.lessons.add({ text: m.text, scope: m.scope || 'project', model: modelName(), source: 'manual' }); if (r) state.lessons.update(r.lesson.id, { pinned: true }, modelName()); return postLessons(); }
+    case 'lessonPromote': return promoteLesson(m.id);
+    case 'ready': pushStatus(); postHistory(); postLessons(); return;
   }
 }
 
@@ -764,7 +902,9 @@ function activate(context) {
     index: root ? new CodeIndex(root, { walk: { exclude: cfg().get('exclude') || [] } }) : null,
     history: root ? new History(root) : null,
     git: root ? new GitSafe(root) : { ok: false, reason: 'no folder' },
-    agent: null, current: null, queue: [], paused: false, planTasks: new Map(), planRun: null, planning: null, indexing: false, embedding: null, screens: null,
+    agent: null, current: null, queue: [], paused: false, planTasks: new Map(), planRun: null, planning: null,
+    lessons: root ? new LessonStore(root, (context.globalStorageUri && context.globalStorageUri.fsPath) || path.join(require('os').homedir(), '.localpilot')) : null,
+    taskInfo: new Map(), watch: new Map(), reflectQueue: [], reflecting: false, selfWrites: 0, indexing: false, embedding: null, screens: null,
     runner: new Runner(),
     log: vscode.window.createOutputChannel('LocalPilot'),
     runOut: vscode.window.createOutputChannel('LocalPilot Run'),
@@ -798,7 +938,7 @@ function activate(context) {
     vscode.commands.registerCommand('localpilot.showSteps', showGitLog),
     vscode.commands.registerCommand('localpilot.editSkill', openSkill),
     vscode.workspace.onDidChangeConfiguration((e) => { if (e.affectsConfiguration('localPilot')) pushStatus(); }),
-    vscode.workspace.onDidSaveTextDocument((d) => { if (path.basename(d.uri.fsPath) === SKILL_FILE) pushStatus(); }),
+    vscode.workspace.onDidSaveTextDocument((d) => { if (path.basename(d.uri.fsPath) === SKILL_FILE) pushStatus(); onSavedLearn(d); }),
     { dispose: () => { state.runner.stop(); if (state.embedding) state.embedding.cancelled = true; } },
   );
 

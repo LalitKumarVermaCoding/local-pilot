@@ -15,10 +15,15 @@
   function showTab(name) {
     $('tabChat').classList.toggle('on', name === 'chat');
     $('tabHistory').classList.toggle('on', name === 'history');
+    $('tabLearned').classList.toggle('on', name === 'learned');
     $('messages').hidden = name !== 'chat';
     $('history').hidden = name !== 'history';
+    $('learned').hidden = name !== 'learned';
     if (name === 'history') send({ type: 'getHistory' });
+    if (name === 'learned') { send({ type: 'getLessons' }); $('learnCount').hidden = true; newLessons = 0; }
   }
+  let newLessons = 0;
+  $('tabLearned').onclick = () => showTab('learned');
   $('tabChat').onclick = () => showTab('chat');
   $('tabHistory').onclick = () => showTab('history');
 
@@ -306,6 +311,46 @@
     if (t.card) t.card.replaceWith(card); else t.box.appendChild(card);
     t.card = card;
   }
+
+  // ---------- learned tab
+  const SRC = { habit: 'seen repeatedly', 'fixed-error': 'from a fixed error', rejected: 'from a rejected change', reverted: 'from a revert', corrected: 'from your correction', manual: 'added by you' };
+  function renderLessons(m) {
+    const c = m.card || {};
+    const sc = $('scorecard'); sc.innerHTML = '';
+    sc.appendChild(el('div', null, `📊 ${c.model || 'model'} · ${c.requests || 0} requests${c.avgSec ? ' · ~' + c.avgSec + 's per answer' : ''}${m.on ? '' : ' · learning OFF'}`));
+    const big = el('div', 'big');
+    const cell = (v, label) => { const d = el('div'); d.append(el('b', null, v), el('span', 'muted small', label)); big.appendChild(d); };
+    cell((c.firstTry || 0) + '%', 'right first try'); cell(String(c.applied || 0), 'applied'); cell(String((c.rejected || 0) + (c.reverted || 0)), 'rejected / reverted');
+    sc.appendChild(big);
+    const habits = Object.entries(c.habits || {}).filter(([, n]) => n > 0).map(([k, n]) => `${k} ×${n}`).join(' · ');
+    if (habits) sc.appendChild(el('div', 'muted small', 'Format slips seen: ' + habits));
+    $('suggest').innerHTML = '';
+    for (const t of c.suggestions || []) $('suggest').appendChild(el('div', 'tip', '💡 ' + t));
+    const list = $('lessonList'); list.innerHTML = '';
+    if (!m.items.length) { list.appendChild(el('div', 'muted pad', 'Nothing learned yet. Lessons appear here when a change is fixed, rejected, reverted or corrected by you, and when the model repeats a format slip.')); return; }
+    for (const l of m.items) {
+      const card = el('div', 'lesson' + (l.active === false ? ' off' : ''));
+      const ta = el('textarea', 'lt'); ta.rows = Math.min(4, Math.max(1, Math.ceil(l.text.length / 58))); ta.value = l.text;
+      ta.onchange = () => send({ type: 'lessonUpdate', id: l.id, patch: { text: ta.value.trim() } });
+      card.appendChild(ta);
+      const meta = el('div', 'meta');
+      meta.append(el('span', 'tagp' + (l.scope === 'model' ? ' model' : ''), l.scope === 'model' ? '🤖 model habit · all projects' : '📁 this project'),
+        el('span', null, SRC[l.source] || l.source), el('span', null, '×' + (l.count || 1)));
+      if (l.promoted) meta.appendChild(el('span', 'add', '→ in rules file'));
+      meta.appendChild(el('span', 'spacer'));
+      const tog = el('label', 'chk'); const cb = el('input'); cb.type = 'checkbox'; cb.checked = l.active !== false;
+      cb.onchange = () => send({ type: 'lessonUpdate', id: l.id, patch: { active: cb.checked } });
+      tog.append(cb, document.createTextNode(' use')); meta.appendChild(tog);
+      if (l.scope !== 'model' && !l.promoted) { const pr = el('button', 'link', '→ rules'); pr.title = 'Move into localpilot-skill.md so the whole team gets it'; pr.onclick = () => { pr.classList.add('busy'); send({ type: 'lessonPromote', id: l.id }); }; meta.appendChild(pr); }
+      const del = el('button', 'link', 'delete'); del.onclick = () => { card.remove(); send({ type: 'lessonDelete', id: l.id }); };
+      meta.appendChild(del);
+      card.appendChild(meta);
+      if (l.example) { const ex = el('div', 'muted small', 'Seen in: ' + l.example.slice(0, 160)); card.appendChild(ex); }
+      list.appendChild(card);
+    }
+  }
+  $('lessonAddBtn').onclick = () => { const v = $('lessonInput').value.trim(); if (!v) return; $('lessonInput').value = ''; pressed($('lessonAddBtn'), 500); send({ type: 'lessonAdd', text: v }); };
+  $('lessonInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('lessonAddBtn').click(); });
   // ---------- history tab
   const STATUS = { queued: '⏳ queued', running: '⚙ running', ready: '● ready to review', applied: '✔ applied', rejected: '✕ rejected', reverted: '↶ reverted', 'partly reverted': '↶ partly reverted', failed: '⚠ failed', nochange: '– no change', cancelled: '– cancelled' };
   function renderHistory() {
@@ -427,6 +472,15 @@
         if (!$('history').hidden) renderHistory();
         break;
       case 'screens': screens = m.screens; renderScreens(); break;
+      case 'lessons': renderLessons(m); break;
+      case 'lessonLearned': {
+        const note = el('div', 'learnnote', `📚 Learned${m.lesson.scope === 'model' ? ' (model habit)' : ''}: ${m.lesson.text}`);
+        const a = el('button', 'link', 'edit'); a.onclick = () => showTab('learned'); note.appendChild(a);
+        if (t) t.box.appendChild(note); else $('messages').appendChild(note);
+        if ($('learned').hidden) { newLessons++; $('learnCount').hidden = false; $('learnCount').textContent = newLessons; }
+        scroll(); break;
+      }
+      case 'lessonsUsed': if (t) { const sm = t.ctx.querySelector('summary'); if (sm) sm.textContent += ` + ${m.count} lesson${m.count > 1 ? 's' : ''}`; const d = el('div', 'muted small', '📚 ' + m.texts.join(' · ')); t.ctx.appendChild(d); } break;
       case 'screenPicked': screen = m.screen; renderChip(); input.focus(); break;
       case 'runStart': $('runtext').textContent = ''; runAppend('$ ' + m.command + '\n'); $('runstate').textContent = 'Running…'; $('btnFix').disabled = true; break;
       case 'runOutput': runAppend(m.text); break;

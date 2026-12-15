@@ -1,4 +1,4 @@
-# LocalPilot (prototype, v0.3)
+# LocalPilot (prototype, v0.4)
 
 LocalPilot is a chat-to-code assistant for VS Code that works only with **your company's local model** (Qwen or similar). It sends nothing to outside services and needs **no npm install, no build step and no dependencies**. It is plain JavaScript that runs on the Node that ships inside VS Code.
 
@@ -95,6 +95,22 @@ For anything bigger than one edit, such as *"add a favourites feature with a pag
 
 Plans are saved in `.localpilot/plans/` and survive restarts.
 
+### Self-learning (Learned tab)
+LocalPilot notices what goes wrong with **your** model in **your** project and turns it into short lessons. The lessons most relevant to each request (≈500 tokens at most) are added to its prompt, for both edits and plans, so the same mistake isn't repeated.
+
+| What happens | What it learns | How |
+|---|---|---|
+| The model repeats an edit-format slip (line numbers in SEARCH, `...` placeholders, missing file path, indentation drift, short paths, whole-file listings, asking NEED for files it already has) | a **model habit**, e.g. *"Never put line numbers in SEARCH"* | detected without a model call; becomes active the 2nd time it's seen. Stored per model and shared by all projects |
+| An error is fixed (**Fix error**, or the plan's automatic fix) | why it broke, e.g. *"Use ./router, never react-router-dom"* | one short background model call with the request, the change, the error and the fix |
+| You **Reject** or **Revert** a change | your reason, made specific | one click on *why* (wrong place, changed too much, style, would break, misunderstood, or type your own; **Skip** learns nothing) |
+| You edit the file yourself within 20 minutes of Apply | what you corrected, e.g. *"text colour is #1d1d1f, never #000"* | your diff vs. the model's diff (small corrections only, under 40 changed lines) |
+
+- Reflection calls run **only when nothing else is waiting** for the model. They reply with one specific rule of 25 words or fewer, or `NONE`. Generic advice is thrown away, and near-duplicates bump a counter (`×3`) instead of piling up.
+- Each lesson the model learns shows up in the chat (📚 Learned: …, **edit**). Expand **Sent N files** on any request to see which lessons were sent with it.
+- **Learned tab:** a scorecard for the model (right first time %, applied, rejected/reverted, seconds per answer, format slips) plus tuning tips, e.g. *"often asks for more files → raise Context Tokens"*. Every lesson can be edited, switched off (**use**), deleted or promoted with **→ rules**, which moves it into `localpilot-skill.md` so the whole team gets it. You can also type your own lesson.
+- Storage: project lessons live in `.localpilot/lessons.json`. Model habits and stats live in VS Code's global storage under `models/<model>.json`, because they belong to the model, not the repo.
+- Settings: `localPilot.learning` (on/off), `localPilot.askWhy` (the reason prompt), `localPilot.lessonTokens` (default 500).
+
 ### Coding rules: `localpilot-skill.md`
 Put your **coding style, architecture and guardrails** in `localpilot-skill.md` at the repo root and commit it, so the team shares it. It's attached to **every** request, edits and plans, as part of the system prompt.
 - **⋯ → Edit coding rules** creates the file with best-practice defaults (architecture, style, guardrails, plus React, Android/Kotlin and iOS/Swift sections) and opens it. Edits apply to the next request; no reload needed.
@@ -177,6 +193,7 @@ core/history.js      request history + before/after snapshots + revert-any-step
 core/gitsafe.js      git safety net on localpilot/<branch> (plumbing, never touches your branch)
 core/planner.js      Plan mode: repo overview prompt, tolerant plan parser, per-step instructions
 core/skill.js        coding rules (localpilot-skill.md) attached to every request
+core/learning.js     self-learning: lessons, model habits, reflection, scorecard
 templates/           best-practice localpilot-skill.md template
 media/               chat panel UI
 cli.js               terminal version

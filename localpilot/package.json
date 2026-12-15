@@ -2,7 +2,7 @@
   "name": "localpilot",
   "displayName": "LocalPilot",
   "description": "Chat-to-code assistant for a locally hosted model (Qwen etc.): local RAG over your repo, reviewable edits, run & fix loop. No external services, no dependencies.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "singaporesdk",
   "license": "MIT",
   "engines": {
@@ -237,6 +237,21 @@
           "type": "string",
           "default": "",
           "markdownDescription": "Optional personal rules file sent before the repo's `localpilot-skill.md`, e.g. `~/localpilot-skill.md`."
+        },
+        "localPilot.learning": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Self-learning: turn mistakes (format habits, fixed errors, rejected/reverted changes, your corrections right after Apply) into short lessons that are added to future prompts. All lessons are listed in the **Learned** tab."
+        },
+        "localPilot.askWhy": {
+          "type": "boolean",
+          "default": true,
+          "description": "When you Reject or Revert a change, ask why (one click) so LocalPilot can learn from it."
+        },
+        "localPilot.lessonTokens": {
+          "type": "number",
+          "default": 500,
+          "description": "Max tokens of lessons added to each request (most relevant first)."
         }
       }
     }

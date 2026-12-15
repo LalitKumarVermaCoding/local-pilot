@@ -323,6 +323,49 @@ function freshRepo() {
     fs.unlinkSync(path.join(repo, 'localpilot-skill.md'));
   });
 
+
+  console.log('Self-learning');
+  const { LessonStore, detectHabits, parseReflection, lessonsBlock } = require('../core/learning');
+  await t('habits: line numbers, "..." placeholders, missing path, no blocks', () => {
+    assert.deepStrictEqual(detectHabits({ answer: 'a.js\n<<<<<<< SEARCH\n12: x()\n13: y()\n=======\nz\n>>>>>>> REPLACE', failures: [], files: [] }), ['lineNumbers']);
+    assert.ok(detectHabits({ answer: 'a.js\n<<<<<<< SEARCH\nx()\n// ...\ny()\n=======\nz\n>>>>>>> REPLACE', failures: [], files: [] }).includes('ellipsis'));
+    assert.ok(detectHabits({ answer: 'x', failures: [{ error: 'No file name given for edit block' }], files: [] }).includes('noPath'));
+    assert.ok(detectHabits({ answer: 'Here:\n```jsx\n' + 'const a = 1;\n'.repeat(30) + '```', failures: [], files: [] }).includes('noBlocks'));
+    assert.deepStrictEqual(detectHabits({ answer: 'a.js\n<<<<<<< SEARCH\nconst x = 1;\n=======\nconst x = 2;\n>>>>>>> REPLACE', failures: [], files: [{ applied: [{ how: 'exact' }] }] }), []);
+  });
+  await t('store: dedup similar lessons, habits need 2 sightings, relevance + token cap, on/off', () => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'lrn-'));
+    const st = new LessonStore(d, path.join(d, 'g'));
+    assert.ok(st.add({ text: 'Use ./router for navigation, never react-router-dom', model: 'm' }).isNew);
+    assert.ok(!st.add({ text: 'Never import react-router-dom; use ./router for navigation.', model: 'm' }).isNew);
+    assert.strictEqual(st.list('m')[0].count, 2);
+    assert.strictEqual(st.habit('m', 'ellipsis'), null);
+    assert.ok(st.habit('m', 'ellipsis').isNew);
+    st.add({ text: 'Prices are SGD with toFixed(2)', model: 'm' });
+    const rel = st.relevant('m', 'show the price on the cart', ['src/screens/CartScreen.jsx']);
+    assert.ok(rel.some((l) => /toFixed/.test(l.text)) && rel.some((l) => l.scope === 'model'));
+    assert.ok(st.relevant('m', 'x', [], 20).length <= 1, 'token cap');
+    const id = st.list('m').find((l) => /toFixed/.test(l.text)).id;
+    st.update(id, { active: false }, 'm');
+    assert.ok(!st.relevant('m', 'price', []).some((l) => /toFixed/.test(l.text)));
+    assert.ok(lessonsBlock(rel).startsWith('\n\n# Lessons learned'));
+    const other = new LessonStore(fs.mkdtempSync(path.join(os.tmpdir(), 'lrn2-')), path.join(d, 'g'));
+    assert.ok(other.list('m').some((l) => l.scope === 'model') && !other.list('m').some((l) => /router/.test(l.text)), 'model habits shared across repos, project lessons not');
+  });
+  await t('reflection parsing rejects NONE and generic advice', () => {
+    assert.strictEqual(parseReflection('NONE'), null);
+    assert.strictEqual(parseReflection('Write clean code.'), null);
+    assert.strictEqual(parseReflection('<think>hmm</think>Rule: Use colors.primary from theme.js for buttons.'), 'Use colors.primary from theme.js for buttons.');
+  });
+  await t('scorecard suggestions from stats', () => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'lrn3-'));
+    const st = new LessonStore(d, d);
+    for (let i = 0; i < 6; i++) { st.stat('m', 'requests'); st.stat('m', 'needRounds'); }
+    st.stat('m', 'timeouts', 2);
+    const c = st.scorecard('m');
+    assert.ok(c.needPct === 100 && c.suggestions.some((x) => /Context Tokens/.test(x)) && c.suggestions.some((x) => /time out/.test(x)));
+  });
+
   console.log('Runner');
   await t('runs a command, captures errors, can be stopped', async () => {
     const r = new Runner();

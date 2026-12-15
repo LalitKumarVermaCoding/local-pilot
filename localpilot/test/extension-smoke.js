@@ -12,7 +12,7 @@ const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'lpx-'));
 fs.cpSync(path.join(__dirname, 'sample'), repo, { recursive: true });
 { const g = (...a) => require('child_process').execFileSync('git', a, { cwd: repo }); g('init', '-q', '-b', 'main'); g('add', '.'); g('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init'); }
 
-const settings = { contextTokens: 3000, noThink: true, exclude: [], autoApply: false, runAfterApply: false, temperature: 0.1, maxTokens: 512, timeoutSec: 30, headers: {}, extraBody: {}, apiStyle: 'auto', embeddingModel: '', runCwd: '' };
+const settings = { learning: false, askWhy: false, contextTokens: 3000, noThink: true, exclude: [], autoApply: false, runAfterApply: false, temperature: 0.1, maxTokens: 512, timeoutSec: 30, headers: {}, extraBody: {}, apiStyle: 'auto', embeddingModel: '', runCwd: '' };
 const posted = [];
 let msgHandler = null;
 const commands = {};
@@ -72,7 +72,7 @@ const vscode = {
     createFileSystemWatcher: () => ({ onDidChange() {}, onDidCreate() {}, onDidDelete() {}, dispose() {} }),
     registerTextDocumentContentProvider: (s, p) => { vscode._provider = p; return { dispose() {} }; },
     onDidChangeConfiguration: () => ({ dispose() {} }),
-    onDidSaveTextDocument: () => ({ dispose() {} }),
+    onDidSaveTextDocument: (h) => { vscode._onSave = h; return { dispose() {} }; },
   },
   window: {
     activeTextEditor: null,
@@ -102,7 +102,8 @@ const waitFor = async (pred, ms = 8000) => { const t = Date.now(); while (Date.n
   settings.baseUrl = `http://127.0.0.1:${mock.port}/v1`;
   settings.model = 'qwen2.5-coder-7b';
   const ext = require('../extension');
-  const ctx = { subscriptions: [], extensionUri: Uri.file(path.join(__dirname, '..')), extensionPath: path.join(__dirname, '..') };
+  const globalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lpg-'));
+  const ctx = { subscriptions: [], extensionUri: Uri.file(path.join(__dirname, '..')), extensionPath: path.join(__dirname, '..'), globalStorageUri: Uri.file(globalDir) };
   ext.activate(ctx);
   const view = {
     webview: { options: {}, cspSource: 'vscode-resource:', html: '', asWebviewUri: (u) => u, postMessage: (m) => { posted.push(m); return true; }, onDidReceiveMessage: (h) => { msgHandler = h; } },
@@ -317,6 +318,116 @@ const waitFor = async (pred, ms = 8000) => { const t = Date.now(); while (Date.n
   const sys = mock.state.requests.filter((r) => r.url === '/v1/chat/completions').pop().body.messages[0].content;
   assert.ok(sys.includes('TEAM RULE: prefix all test ids with qa-'), 'edited rules used immediately');
   console.log('  ✔ coding rules: file created from template, edits apply to the very next request');
+
+
+  // ================= self-learning =================
+  settings.learning = true; settings.askWhy = true;
+  const lastSys = () => mock.state.requests.filter((r) => r.url === '/v1/chat/completions').pop().body.messages[0].content;
+  const idle = async () => { for (let i = 0; i < 100; i++) { await new Promise((r) => setTimeout(r, 30)); } };
+
+  // 1. model habit: line numbers in SEARCH twice -> model lesson
+  posted.length = 0; mock.state.queue.length = 0;
+  const numbered = 'web/src/theme.js\n<<<<<<< SEARCH\n2:   primary: \'#0057ff\',\n3:   background: \'#ffffff\',\n=======\n  primary: \'#123456\',\n>>>>>>> REPLACE';
+  mock.state.queue.push(numbered, numbered, numbered, numbered); // each ask = first answer + one repair round
+  await msgHandler({ type: 'ask', text: 'tweak the primary colour', useEditor: false });
+  await waitFor((m) => m.type === 'turnDone');
+  posted.length = 0;
+  await msgHandler({ type: 'ask', text: 'tweak the primary colour again', useEditor: false });
+  const habitMsg = await waitFor((m) => m.type === 'lessonLearned');
+  assert.ok(/line numbers/.test(habitMsg.lesson.text) && habitMsg.lesson.scope === 'model', JSON.stringify(habitMsg));
+  await waitFor((m) => m.type === 'turnDone');
+  mock.state.queue.push('No change.');
+  await msgHandler({ type: 'ask', text: 'anything else on the theme', useEditor: false });
+  await waitFor((m) => m.type === 'lessonsUsed');
+  assert.ok(lastSys().includes('Never put line numbers in SEARCH'), 'habit lesson in next prompt');
+  assert.ok(fs.existsSync(path.join(globalDir, 'models', 'qwen2.5-coder-7b.json')), 'model habits stored globally');
+  console.log('  ✔ learning: repeated format slip → model habit lesson → sent with later requests (all projects)');
+  await idle();
+
+  // 2. reject + reason -> reflection -> project lesson
+  posted.length = 0; mock.state.queue.length = 0;
+  mock.state.queue.push(
+    'web/src/screens/LoginScreen.jsx\n<<<<<<< SEARCH\n    backgroundColor: \'#333333\',\n=======\n    backgroundColor: \'#0000ff\',\n>>>>>>> REPLACE',
+    'Use colors.primary from web/src/theme.js for button backgrounds; never hard-code hex colours in screens.');
+  await msgHandler({ type: 'ask', text: 'make the web login button blue', useEditor: false });
+  const rj = await waitFor((m) => m.type === 'turnDone' && m.files.length);
+  await msgHandler({ type: 'reject', id: rj.id });
+  const refl = await waitFor((m) => m.type === 'lessonLearned' && m.lesson.source === 'rejected');
+  assert.ok(/colors\.primary/.test(refl.lesson.text));
+  const reflReq = mock.state.requests.filter((r) => r.url === '/v1/chat/completions').pop().body.messages;
+  assert.ok(reflReq[0].content.includes('write ONE rule') && reflReq[1].content.includes("User's reason: Wrong file or wrong place") && reflReq[1].content.includes("#0000ff"));
+  mock.state.queue.push('No change.');
+  posted.length = 0;
+  await msgHandler({ type: 'ask', text: 'change the login button background colour', useEditor: false });
+  await waitFor((m) => m.type === 'turnDone');
+  assert.ok(lastSys().includes('Use colors.primary from web/src/theme.js'), 'project lesson used for a related request');
+  console.log('  ✔ learning: Reject → "why?" → one reflection call → project lesson → used next time');
+  await idle();
+
+  // 3. error fixed -> lesson about the cause
+  posted.length = 0; mock.state.queue.length = 0;
+  mock.state.queue.push(
+    'web/src/screens/HomeScreen.jsx\n<<<<<<< SEARCH\n      <h2>Hello {user.name}',
+    'web/src/screens/HomeScreen.jsx\n<<<<<<< SEARCH\n      <p>Your recent orders will show up here.</p>\n=======\n      <p>{user.orders.lenght} orders</p>\n>>>>>>> REPLACE');
+  mock.state.queue.length = 0;
+  mock.state.queue.push('web/src/screens/HomeScreen.jsx\n<<<<<<< SEARCH\n      <p>Your recent orders will show up here.</p>\n=======\n      <p>{user.orders.lenght} orders</p>\n>>>>>>> REPLACE');
+  await msgHandler({ type: 'ask', text: 'show the order count on home', useEditor: false });
+  const bad = await waitFor((m) => m.type === 'turnDone' && m.files.length);
+  settings.runCommand = 'echo "TypeError: Cannot read properties of undefined (reading \'lenght\') at HomeScreen (web/src/screens/HomeScreen.jsx:8:22)" >&2; exit 1';
+  await msgHandler({ type: 'apply', id: bad.id, run: true });
+  await waitFor((m) => m.type === 'runExit');
+  posted.length = 0;
+  mock.state.queue.push('web/src/screens/HomeScreen.jsx\n<<<<<<< SEARCH\n      <p>{user.orders.lenght} orders</p>\n=======\n      <p>{user.orders.length} orders</p>\n>>>>>>> REPLACE',
+    'Spell array length as .length; in HomeScreen read user.orders.length, never .lenght.');
+  await msgHandler({ type: 'fix' });
+  const fx = await waitFor((m) => m.type === 'turnDone' && m.files.length);
+  await msgHandler({ type: 'apply', id: fx.id });
+  const fl = await waitFor((m) => m.type === 'lessonLearned' && m.lesson.source === 'fixed-error');
+  assert.ok(/length/.test(fl.lesson.text));
+  const fReq = mock.state.requests.filter((r) => r.url === '/v1/chat/completions').pop().body.messages[1].content;
+  assert.ok(fReq.includes('Error it caused') && fReq.includes('The fix that worked') && fReq.includes('show the order count on home'));
+  console.log('  ✔ learning: error → Fix error → applied → lesson about the cause (with the error and both diffs)');
+  await idle();
+
+  // 4. user corrects the file right after Apply -> lesson
+  posted.length = 0; mock.state.queue.length = 0;
+  mock.state.queue.push('web/src/theme.js\n<<<<<<< SEARCH\n  text: \'#222222\',\n=======\n  text: \'#000000\',\n>>>>>>> REPLACE',
+    'Body text colour in web/src/theme.js is #1d1d1f (Apple-style near-black); never pure #000000.');
+  await msgHandler({ type: 'ask', text: 'make body text black', useEditor: false });
+  const cr = await waitFor((m) => m.type === 'turnDone' && m.files.length);
+  await msgHandler({ type: 'apply', id: cr.id });
+  await new Promise((r) => setTimeout(r, 900)); // our own save is ignored
+  const tp = path.join(repo, 'web/src/theme.js');
+  const tdoc = await vscode.workspace.openTextDocument(tp);
+  const corrected = tdoc.getText().replace("'#000000'", "'#1d1d1f'");
+  assert.notStrictEqual(corrected, tdoc.getText());
+  tdoc._set(corrected); fs.writeFileSync(tp, corrected);
+  vscode._onSave(tdoc);
+  const cl = await waitFor((m) => m.type === 'lessonLearned' && m.lesson.source === 'corrected');
+  assert.ok(/#1d1d1f/.test(cl.lesson.text));
+  assert.ok(mock.state.requests.filter((r) => r.url === '/v1/chat/completions').pop().body.messages[1].content.includes("The user's own correction"));
+  console.log("  ✔ learning: you fix the model's edit yourself after Apply → lesson from your correction");
+  await idle();
+
+  // 5. Learned tab: scorecard, edit, switch off, promote to rules, manual lesson
+  posted.length = 0;
+  await msgHandler({ type: 'getLessons' });
+  const L = await waitFor((m) => m.type === 'lessons');
+  assert.ok(L.items.length >= 4 && L.card.requests >= 5 && typeof L.card.firstTry === 'number', JSON.stringify(L.card));
+  const proj = L.items.find((x) => x.source === 'rejected');
+  await msgHandler({ type: 'lessonPromote', id: proj.id });
+  assert.ok(fs.readFileSync(path.join(repo, 'localpilot-skill.md'), 'utf8').includes('## Learned rules\n- Use colors.primary'));
+  const corr = L.items.find((x) => x.source === 'corrected');
+  await msgHandler({ type: 'lessonUpdate', id: corr.id, patch: { active: false } });
+  await msgHandler({ type: 'lessonAdd', text: 'Prices always use toFixed(2) with a $ sign' });
+  mock.state.queue.push('No change.');
+  posted.length = 0;
+  await msgHandler({ type: 'ask', text: 'show a price on the theme preview', useEditor: false });
+  await waitFor((m) => m.type === 'turnDone');
+  const sys2 = lastSys();
+  assert.ok(sys2.includes('Prices always use toFixed(2)') && !sys2.includes('#1d1d1f (Apple-style') && (sys2.match(/Use colors\.primary/g) || []).length === 1, 'manual on, disabled off, promoted only once (in rules)');
+  console.log('  ✔ Learned tab: scorecard, switch off, promote to rules file, add your own lesson');
+  await idle();
 
   await ext.deactivate();
   await mock.close();

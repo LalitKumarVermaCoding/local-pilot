@@ -8,6 +8,7 @@ const { parseEdits, computeEdits } = require('./edits');
 const { stripThinking } = require('./llm');
 const { findScreens, matchScreen } = require('./screens');
 const { skillBlock } = require('./skill');
+const { lessonsBlock } = require('./learning');
 
 const SYSTEM_PROMPT = `You are a precise coding assistant working inside the user's repository (Android, iOS, React/web).
 You only see the code excerpts given to you. Make the smallest change that does what the user asks.
@@ -89,7 +90,10 @@ class Agent {
     if (this.settings.noThink) userMsg += '\n/no_think';
 
     const skill = typeof this.settings.skill === 'function' ? this.settings.skill() : this.settings.skill;
-    const messages = [{ role: 'system', content: SYSTEM_PROMPT + skillBlock(skill) }, ...this.history.slice(-4), { role: 'user', content: userMsg }];
+    const lessons = this.settings.lessons ? this.settings.lessons(req.query, ctx.sections.map((x) => x.file)) : [];
+    if (lessons.length) on({ type: 'lessonsUsed', count: lessons.length, texts: lessons.map((l) => l.text) });
+    const messages = [{ role: 'system', content: SYSTEM_PROMPT + skillBlock(skill) + lessonsBlock(lessons) }, ...this.history.slice(-4), { role: 'user', content: userMsg }];
+    const signals = { needRounds: 0, needAlreadySent: false, repaired: false, shortPaths: 0, lessons: lessons.length };
     let answer = '', parsed = null, modelMs = 0, rounds = 0;
     const sentFiles = new Set(ctx.sections.map((s) => s.file));
 
@@ -108,7 +112,9 @@ class Agent {
         const rel = this.index.resolvePath(p);
         if (rel && !sentFiles.has(rel)) { add.push(rel); sentFiles.add(rel); }
       }
+      signals.needRounds++;
       if (!add.length) {
+        signals.needAlreadySent = true;
         // everything it asked for was already in the prompt: nudge it to answer
         messages.push({ role: 'assistant', content: answer });
         messages.push({ role: 'user', content: `Those files are already included above (${parsed.needs.join(', ')}). Make the change now with SEARCH/REPLACE blocks.${this.settings.noThink ? '\n/no_think' : ''}` });
@@ -122,12 +128,18 @@ class Agent {
     }
 
     let result = computeEdits(this.index.root, parsed.blocks, (p) => this.index.resolvePath(p));
+    for (const b of parsed.blocks) {
+      const r = b.file && this.index.resolvePath(b.file);
+      if (r && r !== b.file.replace(/^\.?\//, '') && !r.endsWith('/' + b.file.replace(/^\.?\//, ''))) signals.shortPaths++;
+      else if (r && b.file && !b.file.includes('/') && r.includes('/')) signals.shortPaths++;
+    }
 
     // one repair round for SEARCH blocks that did not match
     if (result.failures.length && this.settings.repairEdits && !(signal && signal.aborted)) {
       const fixable = result.failures.filter((f) => f.file !== '(unknown)' && this.index.files[f.file]);
       if (fixable.length) {
         on({ type: 'repair', count: fixable.length });
+        signals.repaired = true;
         const parts = fixable.map((f) => {
           const near = buildContext(this.index, { query: f.search, pinned: [f.file] }, { budgetTokens: 2500, maxChunks: 0 });
           return `This SEARCH did not match ${f.file}:\n\`\`\`\n${f.search}\n\`\`\`\nCurrent content:\n${renderContext({ ...near, repoMap: '' })}`;
@@ -150,7 +162,7 @@ class Agent {
     this.history.push({ role: 'assistant', content: (parsed.prose || '(edit)') + (changed.length ? `\n[Changed: ${changed.join(', ')}]` : '') });
     if (this.history.length > 8) this.history = this.history.slice(-8);
 
-    return { answer, prose: parsed.prose, files: result.files, failures: result.failures, context: ctx.reasons, needs: parsed.needs, ms: Date.now() - t0, modelMs };
+    return { answer, prose: parsed.prose, files: result.files, failures: result.failures, context: ctx.reasons, needs: parsed.needs, ms: Date.now() - t0, modelMs, signals };
   }
 }
 

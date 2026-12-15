@@ -28,6 +28,7 @@
   <div id="tabs">
     <button id="tabChat" class="tab on">Chat</button>
     <button id="tabHistory" class="tab">History <span id="histCount" class="badge" hidden></span></button>
+    <button id="tabLearned" class="tab" title="What LocalPilot learned about this model and project">Learned <span id="learnCount" class="badge" hidden></span></button>
     <span class="spacer"></span>
     <span id="gitTag" class="muted"></span>
   </div>
@@ -51,6 +52,13 @@
   <div id="history" hidden>
     <input id="histFilter" type="search" placeholder="Filter history…">
     <div id="histList"></div>
+  </div>
+
+  <div id="learned" hidden>
+    <div id="scorecard"></div>
+    <div id="suggest"></div>
+    <div class="addrow"><input id="lessonInput" type="text" placeholder="Teach a rule, e.g. “Prices always use toFixed(2)”"><button id="lessonAddBtn">Add</button></div>
+    <div id="lessonList"></div>
   </div>
 
   <div id="runlog" hidden>
